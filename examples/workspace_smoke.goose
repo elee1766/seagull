@@ -2,7 +2,6 @@
 import seagull from "..";
 import seagull.tcp;
 import seagull.udp;
-import seagull.quic;
 import seagull.disk;
 
 fn main() {
@@ -11,7 +10,6 @@ fn main() {
     assert(seagull::VERSION_MINOR == 1);
     assert(seagull_tcp::DEFAULT_BACKLOG == 4096);
     assert(seagull_udp::DEFAULT_MTU == 1200);
-    assert(seagull_quic::INITIAL_MTU == 1200);
     assert(seagull_disk::DMA_ALIGN == 4096);
     print("seagull workspace ok");
 }

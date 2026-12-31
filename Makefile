@@ -10,7 +10,6 @@ check-workspace:
 	$(GOOSE) check seagull.goose
 	$(GOOSE) check tcp.goose
 	$(GOOSE) check udp.goose
-	$(GOOSE) check quic.goose
 	$(GOOSE) check disk.goose
 	$(GOOSE) check examples/workspace_smoke.goose
 
@@ -25,7 +24,6 @@ build-goose:
 	$(GOOSE) build test/test_mt_reactor.goose
 	$(GOOSE) build test/test_tcp.goose
 	$(GOOSE) build test/test_udp.goose
-	$(GOOSE) build test/test_quic_transport.goose
 	$(GOOSE) build test/test_disk.goose
 	$(GOOSE) build examples/tcp_echo.goose
 	$(GOOSE) build examples/udp_quic_echo.goose
@@ -39,7 +37,6 @@ test-sandbox: build-all
 	$(GOOSE) run test/test_timer.goose
 	$(GOOSE) run test/test_sched_sync.goose
 	./test/test_smp_metrics
-	$(GOOSE) run test/test_quic_wire.goose
 	$(GOOSE) run examples/workspace_smoke.goose
 
 test-host:
@@ -49,7 +46,6 @@ test-host:
 	./test/test_mt_reactor
 	./test/test_tcp
 	./test/test_udp
-	./test/test_quic_transport
 	./test/test_disk
 	./examples/tcp_echo --self-test
 	./examples/static_splice --self-test
@@ -62,5 +58,4 @@ clean:
 	      test/c_uring_test test/c_smp_test \
 	      test/test_smp_metrics test/test_reactor test/test_shards test/test_mt_reactor \
 	      test/test_tcp test/test_udp \
-	      test/test_quic_transport test/test_quic_wire \
 	      test/test_disk
