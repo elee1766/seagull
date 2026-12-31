@@ -41,6 +41,12 @@ typedef struct { uint64_t      *data; int64_t len; } sg_sl_u64;
 #define SG_PLACE_MAX_SPREAD 2u
 #define SG_PLACE_MAX_PACK   3u
 
+/* Reactor backend selectors (Seastar-style: io_uring / linux-aio / epoll). */
+#define SG_BACKEND_AUTO      0u
+#define SG_BACKEND_IO_URING  1u
+#define SG_BACKEND_LINUX_AIO 2u
+#define SG_BACKEND_EPOLL     3u
+
 /* TX buffer tier encoding in u16 tx_id: bit 15 = 0 (small), 1 (large). */
 #define SG_TX_TIER_SMALL 0u
 #define SG_TX_TIER_LARGE 1u

@@ -89,6 +89,31 @@ enum ShardRole {
     Compute,
 }
 
+// Reactor I/O backend (Seastar-style: Auto = io_uring -> linux-aio -> epoll,
+// or override at runtime via `SEAGULL_BACKEND=io_uring|linux-aio|epoll|auto`).
+enum ReactorBackend {
+    Auto,
+    IoUring,
+    LinuxAio,
+    Epoll,
+}
+
+inline fn backend_to_u32(b: ReactorBackend) -> u32 {
+    return match b {
+        Auto     => BACKEND_AUTO,
+        IoUring  => BACKEND_IO_URING,
+        LinuxAio => BACKEND_LINUX_AIO,
+        Epoll    => BACKEND_EPOLL,
+    };
+}
+
+inline fn u32_to_backend(code: u32) -> ReactorBackend {
+    if code == BACKEND_IO_URING  { return ReactorBackend.IoUring; }
+    if code == BACKEND_LINUX_AIO { return ReactorBackend.LinuxAio; }
+    if code == BACKEND_EPOLL     { return ReactorBackend.Epoll; }
+    return ReactorBackend.Auto;
+}
+
 // ---- Coroutine <-> Reactor Protocol (Fixed-mode, compact <= 24 B / <= 12 B) ----
 enum Wait {
     // TCP stream

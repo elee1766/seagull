@@ -14,8 +14,9 @@ struct ShardSpec {
     role:           ShardRole  = ShardRole.Symmetric,
     smp_mesh:       u64        = 0,
     stall_detector: u64        = 0,
-    signal_fd:      i32        = -1,
-    policy:         PollPolicy = PollPolicy.Sleep,
+    signal_fd:      i32            = -1,
+    policy:         PollPolicy     = PollPolicy.Sleep,
+    backend:        ReactorBackend = ReactorBackend.Auto,
 }
 
 // Flat fixed-size, `thread_fn`-safe per-shard runtime state (zero global root structs).
@@ -76,7 +77,8 @@ fn shard_ctx_init(spec: ShardSpec, sq_entries: u32, rx_count: u32, rx_size: u32,
                   tx_small: u32, tx_large: u32) -> ShardCtx, bool {
     let _ = pin_thread(spec.cpu_id);
 
-    let ring = ring_create(
+    let ring = ring_create_backend(
+        backend_to_u32(spec.backend),
         sq_entries,
         rx_count, rx_size,
         tx_small, 4096,

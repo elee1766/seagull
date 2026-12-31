@@ -22,6 +22,11 @@ const PLACE_FIXED:      u32 = 1;
 const PLACE_MAX_SPREAD: u32 = 2;
 const PLACE_MAX_PACK:   u32 = 3;
 
+const BACKEND_AUTO:      u32 = 0;
+const BACKEND_IO_URING:  u32 = 1;
+const BACKEND_LINUX_AIO: u32 = 2;
+const BACKEND_EPOLL:     u32 = 3;
+
 const OPEN_READ:     u32 = 1;
 const OPEN_WRITE:    u32 = 2;
 const OPEN_CREATE:   u32 = 4;
@@ -87,6 +92,15 @@ extern fn ring_create(sq_entries: u32, rx_count: u32, rx_size: u32,
                       fixed_files_cap: u32,
                       enable_latency_ring: bool,
                       enable_poll_ring: bool) -> u64 = "sg_ring_create";
+extern fn ring_create_backend(backend: u32,
+                              sq_entries: u32, rx_count: u32, rx_size: u32,
+                              tx_small_count: u32, tx_small_size: u32,
+                              tx_large_count: u32, tx_large_size: u32,
+                              dma_count: u32, dma_size: u32,
+                              fixed_files_cap: u32,
+                              enable_latency_ring: bool,
+                              enable_poll_ring: bool) -> u64 = "sg_ring_create_backend";
+extern fn ring_backend(ring: u64) -> u32 = "sg_ring_backend";
 extern fn ring_destroy(ring: u64) = "sg_ring_destroy";
 extern fn ring_register_napi(ring: u64, busy_poll_to_us: u32, prefer_busy_poll: bool) -> i32 = "sg_ring_register_napi";
 

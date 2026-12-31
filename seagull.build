@@ -1,8 +1,11 @@
-// Seagull core native C build sidecar (Linux io_uring + SMP + Net + Sys).
+// Seagull core native C build sidecar (Linux io_uring / linux-aio / epoll + SMP + Net + Sys).
 c_sources_linux = [
     "src/sg_sys.c",
     "src/sg_smp.c",
     "src/sg_net.c",
+    "src/sg_backend_common.c",
+    "src/sg_backend_epoll.c",
+    "src/sg_backend_aio.c",
     "src/sg_uring.c",
 ];
 c_include = ["include"];

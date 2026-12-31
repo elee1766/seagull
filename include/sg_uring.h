@@ -26,6 +26,16 @@ uint64_t sg_ring_create(uint32_t sq_entries,
                         uint32_t fixed_files_cap,
                         bool enable_latency_ring,
                         bool enable_poll_ring);
+uint64_t sg_ring_create_backend(uint32_t backend,
+                                uint32_t sq_entries,
+                                uint32_t rx_count, uint32_t rx_size,
+                                uint32_t tx_small_count, uint32_t tx_small_size,
+                                uint32_t tx_large_count, uint32_t tx_large_size,
+                                uint32_t dma_count, uint32_t dma_size,
+                                uint32_t fixed_files_cap,
+                                bool enable_latency_ring,
+                                bool enable_poll_ring);
+uint32_t sg_ring_backend(uint64_t ring);
 void     sg_ring_destroy(uint64_t ring);
 
 /* Opt-in Linux 6.9+ IORING_REGISTER_NAPI busy-poll on main_ring/latency_ring. Returns 0 or -errno. */

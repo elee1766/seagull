@@ -83,9 +83,10 @@ struct ReactorConfig {
     policy:              PollPolicy = PollPolicy.Sleep,
     shard_id:            u32        = 0,
     num_shards:          u32        = 1,
-    smp_mesh:            u64        = 0,
-    stall_detector:      u64        = 0,
-    signal_fd:           i32        = -1,
+    smp_mesh:            u64            = 0,
+    stall_detector:      u64            = 0,
+    signal_fd:           i32            = -1,
+    backend:             ReactorBackend = ReactorBackend.Auto,
 }
 
 struct ReactorState {
@@ -189,7 +190,8 @@ fn conn_release(c: linear Conn&) {
 
 // ---- Reactor lifecycle ----
 fn reactor_init(cfg: ReactorConfig) -> bool {
-    let r = ring_create(
+    let r = ring_create_backend(
+        backend_to_u32(cfg.backend),
         cfg.sq_entries,
         cfg.rx_count, cfg.rx_size,
         cfg.tx_small_count, cfg.tx_small_size,
@@ -319,6 +321,11 @@ fn reactor_request_stop() {
 
 fn reactor_should_stop() -> bool {
     return reactor.stop_requested;
+}
+
+fn reactor_backend() -> ReactorBackend {
+    if reactor.ring == 0 { return ReactorBackend.Auto; }
+    return u32_to_backend(ring_backend(reactor.ring));
 }
 
 // ---- Task slot lifecycle ----

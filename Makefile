@@ -16,7 +16,7 @@ check-workspace:
 
 build-c:
 	$(CC) $(CFLAGS) src/sg_smp.c test/c_smp_test.c -lpthread -o test/c_smp_test
-	$(CC) $(CFLAGS) src/sg_uring.c src/sg_net.c src/sg_sys.c test/c_uring_test.c -lpthread -o test/c_uring_test
+	$(CC) $(CFLAGS) src/sg_uring.c src/sg_backend_common.c src/sg_backend_epoll.c src/sg_backend_aio.c src/sg_net.c src/sg_sys.c test/c_uring_test.c -lpthread -o test/c_uring_test
 
 build-goose:
 	$(GOOSE) build test/test_smp_metrics.goose
@@ -26,6 +26,7 @@ build-goose:
 	$(GOOSE) build test/test_udp.goose
 	$(GOOSE) build test/test_quic_transport.goose
 	$(GOOSE) build test/test_disk.goose
+	$(GOOSE) build test/test_runtime_stress.goose
 	$(GOOSE) build examples/tcp_echo.goose
 	$(GOOSE) build examples/udp_quic_echo.goose
 	$(GOOSE) build examples/static_splice.goose
@@ -35,23 +36,40 @@ build-all: check build-c build-goose
 
 test-sandbox: build-all
 	./test/c_smp_test
+	SEAGULL_BACKEND=epoll ./test/c_uring_test
+	SEAGULL_BACKEND=linux-aio ./test/c_uring_test
 	$(GOOSE) run test/test_timer.goose
 	$(GOOSE) run test/test_sched_sync.goose
 	./test/test_smp_metrics
 	$(GOOSE) run test/test_quic_wire.goose
 	$(GOOSE) run examples/workspace_smoke.goose
+	SEAGULL_BACKEND=epoll ./test/test_reactor
+	SEAGULL_BACKEND=epoll ./test/test_shards
+	SEAGULL_BACKEND=epoll ./test/test_tcp
+	SEAGULL_BACKEND=epoll ./test/test_udp
+	SEAGULL_BACKEND=epoll ./test/test_quic_transport
+	SEAGULL_BACKEND=epoll ./test/test_disk
+	SEAGULL_BACKEND=epoll ./test/test_runtime_stress
+	SEAGULL_BACKEND=linux-aio ./test/test_reactor
+	SEAGULL_BACKEND=linux-aio ./test/test_shards
+	SEAGULL_BACKEND=linux-aio ./test/test_tcp
+	SEAGULL_BACKEND=linux-aio ./test/test_udp
+	SEAGULL_BACKEND=linux-aio ./test/test_quic_transport
+	SEAGULL_BACKEND=linux-aio ./test/test_disk
+	SEAGULL_BACKEND=linux-aio ./test/test_runtime_stress
 
 test-host:
-	./test/c_uring_test
-	./test/test_reactor
-	./test/test_shards
-	./test/test_tcp
-	./test/test_udp
-	./test/test_quic_transport
-	./test/test_disk
-	./examples/tcp_echo --self-test
-	./examples/static_splice --self-test
-	./examples/disk_bench
+	SEAGULL_BACKEND=io_uring ./test/c_uring_test
+	SEAGULL_BACKEND=io_uring ./test/test_reactor
+	SEAGULL_BACKEND=io_uring ./test/test_shards
+	SEAGULL_BACKEND=io_uring ./test/test_tcp
+	SEAGULL_BACKEND=io_uring ./test/test_udp
+	SEAGULL_BACKEND=io_uring ./test/test_quic_transport
+	SEAGULL_BACKEND=io_uring ./test/test_disk
+	SEAGULL_BACKEND=io_uring ./test/test_runtime_stress
+	SEAGULL_BACKEND=io_uring ./examples/tcp_echo --self-test
+	SEAGULL_BACKEND=io_uring ./examples/static_splice --self-test
+	SEAGULL_BACKEND=io_uring ./examples/disk_bench
 
 test: test-sandbox test-host
 
@@ -61,4 +79,4 @@ clean:
 	      test/test_smp_metrics test/test_reactor test/test_shards \
 	      test/test_tcp test/test_udp \
 	      test/test_quic_transport test/test_quic_wire \
-	      test/test_disk
+	      test/test_disk test/test_runtime_stress

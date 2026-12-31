@@ -2,44 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "sg_uring.h"
-
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <linux/io_uring.h>
-#include <linux/time_types.h>
-#include <netinet/in.h>
-#include <netinet/udp.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-#ifndef SOL_UDP
-#define SOL_UDP 17
-#endif
-#ifndef UDP_SEGMENT
-#define UDP_SEGMENT 103
-#endif
-#ifndef UDP_GRO
-#define UDP_GRO 104
-#endif
-
-#define SG_MAX_IOV          8u
-#define SG_CMSG_CAP         128u
-#define SG_CONNECT_POOL_SZ  64u
-#define SG_CONNECT_POOL_MSK (SG_CONNECT_POOL_SZ - 1u)
-#define SG_PBUF_MAX_ENTRIES 32768u
-#define SG_DMA_ALIGN        4096u
+#include "sg_ring_internal.h"
 
 _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t), "_Atomic uint32_t size mismatch");
 _Static_assert(sizeof(_Atomic uint16_t) == sizeof(uint16_t), "_Atomic uint16_t size mismatch");
@@ -67,16 +30,7 @@ static inline int sys_io_uring_register(int fd, unsigned int opcode, const void 
 }
 
 static inline uint32_t next_pow2_u32(uint32_t v) {
-    if (v <= 1u) {
-        return 1u;
-    }
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    return v + 1u;
+    return sg_next_pow2_u32(v);
 }
 
 static inline size_t page_align_up(size_t n) {
@@ -93,126 +47,8 @@ static inline uint32_t poll_events_to_uring(uint32_t mask) {
 #endif
 }
 
-/* ---- Internal structures ---- */
-
-typedef struct {
-    int       fd;
-    uint32_t  features;
-    uint32_t  setup_flags;
-    bool      active;
-
-    /* mmap regions */
-    void     *sq_ptr;
-    size_t    sq_mmap_len;
-    void     *cq_ptr;
-    size_t    cq_mmap_len;
-    bool      single_mmap;
-    struct io_uring_sqe *sqes;
-    size_t    sqes_mmap_len;
-
-    /* SQ ring pointers */
-    _Atomic uint32_t *sq_head;
-    _Atomic uint32_t *sq_tail;
-    _Atomic uint32_t *sq_flags;
-    uint32_t *sq_dropped;
-    uint32_t *sq_array;
-    uint32_t  sq_mask;
-    uint32_t  sq_entries;
-    uint32_t  sq_local_tail;
-
-    /* CQ ring pointers */
-    _Atomic uint32_t *cq_head;
-    _Atomic uint32_t *cq_tail;
-    uint32_t *cq_overflow;
-    struct io_uring_cqe *cqes;
-    uint32_t  cq_mask;
-    uint32_t  cq_entries;
-
-    /* Kernel-provided RX buffer ring (bgid = 0) */
-    struct io_uring_buf_ring *pbuf_ring;
-    size_t    pbuf_mmap_len;
-    uint32_t  pbuf_entries;
-    uint32_t  pbuf_mask;
-    uint16_t  pbuf_tail;
-    bool      pbuf_registered;
-
-    /* Registered fixed-file table flag */
-    bool      files_registered;
-} sg_raw_ring_t;
-
-typedef struct {
-    struct msghdr           msg;
-    struct iovec            iov[SG_MAX_IOV];
-    struct sockaddr_storage addr;
-    uint8_t                 cmsg[SG_CMSG_CAP] __attribute__((aligned(8)));
-    uint32_t                iov_count;
-} sg_tx_desc_t;
-
-typedef struct {
-    sg_raw_ring_t main_ring;
-    sg_raw_ring_t latency_ring;
-    sg_raw_ring_t poll_ring;
-
-    /* Unified RX arena partitioned between main_ring [0..main_rx_count) and
-       latency_ring [main_rx_count..rx_total). */
-    uint8_t  *rx_arena;
-    size_t    rx_arena_len;
-    uint32_t  rx_size;
-    uint32_t  main_rx_count;
-    uint32_t  lat_rx_count;
-    uint32_t  rx_total;
-
-    /* Two-tier TX slabs + paired C descriptors */
-    uint8_t      *tx_small_arena;
-    size_t        tx_small_arena_len;
-    uint32_t      tx_small_count;
-    uint32_t      tx_small_size;
-    sg_tx_desc_t *tx_small_descs;
-    uint16_t     *tx_small_free;
-    uint8_t      *tx_small_used;
-    uint32_t      tx_small_free_top;
-    uint32_t      tx_small_in_use;
-
-    uint8_t      *tx_large_arena;
-    size_t        tx_large_arena_len;
-    uint32_t      tx_large_count;
-    uint32_t      tx_large_size;
-    sg_tx_desc_t *tx_large_descs;
-    uint16_t     *tx_large_free;
-    uint8_t      *tx_large_used;
-    uint32_t      tx_large_free_top;
-    uint32_t      tx_large_in_use;
-
-    /* 4 KiB-aligned DMA disk slab */
-    uint8_t  *dma_arena;
-    size_t    dma_arena_len;
-    uint32_t  dma_count;
-    uint32_t  dma_size;
-    uint16_t *dma_free;
-    uint8_t  *dma_used;
-    uint32_t  dma_free_top;
-    uint32_t  dma_in_use;
-
-    /* Sparse fixed file table tracking */
-    uint32_t  fixed_files_cap;
-    uint32_t *file_free_stack;
-    uint8_t  *file_slot_used;
-    int32_t  *file_raw_fds;
-    uint32_t  file_free_top;
-
-    /* C-owned connect sockaddr pool (never pass stack addresses to io_uring) */
-    struct sockaddr_storage connect_addrs[SG_CONNECT_POOL_SZ];
-    uint32_t                connect_addr_cursor;
-
-    /* Reusable non-blocking pipe pair for zero-copy IORING_OP_SPLICE */
-    int splice_pipe[2];
-
-    /* Shared C-owned template msghdr for IORING_OP_RECVMSG + PBUF_RING */
-    struct msghdr recvmsg_tmpl;
-} sg_shard_ring_t;
-
 static inline sg_shard_ring_t *as_shard(uint64_t ring) {
-    return (sg_shard_ring_t *)(uintptr_t)ring;
+    return sg_as_shard(ring);
 }
 
 static inline sg_raw_ring_t *select_ring(sg_shard_ring_t *s, uint32_t target_ring) {
@@ -229,6 +65,17 @@ static inline sg_raw_ring_t *select_ring(sg_shard_ring_t *s, uint32_t target_rin
         return s->poll_ring.active ? &s->poll_ring : NULL;
     }
     return NULL;
+}
+
+static inline int32_t soft_enqueue_op(sg_shard_ring_t *s, uint32_t op_idx) {
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_enqueue_op(s, op_idx);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_enqueue_op(s, op_idx);
+    }
+    sg_op_free(s, op_idx);
+    return -EINVAL;
 }
 
 /* ---- Raw io_uring setup / teardown / submission helpers ---- */
@@ -581,14 +428,35 @@ static int32_t fill_sockaddr(uint8_t family, sg_csl_u8 ip, uint16_t port,
 
 /* ---- Ring lifecycle ---- */
 
-uint64_t sg_ring_create(uint32_t sq_entries,
-                        uint32_t rx_count, uint32_t rx_size,
-                        uint32_t tx_small_count, uint32_t tx_small_size,
-                        uint32_t tx_large_count, uint32_t tx_large_size,
-                        uint32_t dma_count, uint32_t dma_size,
-                        uint32_t fixed_files_cap,
-                        bool enable_latency_ring,
-                        bool enable_poll_ring) {
+static uint32_t resolve_env_backend(uint32_t requested) {
+    if (requested != SG_BACKEND_AUTO) {
+        return requested;
+    }
+    const char *env = getenv("SEAGULL_BACKEND");
+    if (env == NULL || env[0] == '\0' || strcmp(env, "auto") == 0) {
+        return SG_BACKEND_AUTO;
+    }
+    if (strcmp(env, "io_uring") == 0 || strcmp(env, "uring") == 0) {
+        return SG_BACKEND_IO_URING;
+    }
+    if (strcmp(env, "linux-aio") == 0 || strcmp(env, "linux_aio") == 0 || strcmp(env, "aio") == 0) {
+        return SG_BACKEND_LINUX_AIO;
+    }
+    if (strcmp(env, "epoll") == 0) {
+        return SG_BACKEND_EPOLL;
+    }
+    return SG_BACKEND_AUTO;
+}
+
+static uint64_t ring_create_single_backend(uint32_t chosen_backend,
+                                           uint32_t sq_entries,
+                                           uint32_t rx_count, uint32_t rx_size,
+                                           uint32_t tx_small_count, uint32_t tx_small_size,
+                                           uint32_t tx_large_count, uint32_t tx_large_size,
+                                           uint32_t dma_count, uint32_t dma_size,
+                                           uint32_t fixed_files_cap,
+                                           bool enable_latency_ring,
+                                           bool enable_poll_ring) {
     if (rx_count > SG_PBUF_MAX_ENTRIES ||
         tx_small_count > 32767u || tx_large_count > 32767u ||
         dma_count > 65535u) {
@@ -599,38 +467,35 @@ uint64_t sg_ring_create(uint32_t sq_entries,
     if (s == NULL) {
         return 0;
     }
+    s->backend = chosen_backend;
+    s->enable_latency_ring = enable_latency_ring;
+    s->enable_poll_ring = enable_poll_ring;
     s->main_ring.fd = -1;
     s->latency_ring.fd = -1;
     s->poll_ring.fd = -1;
     s->splice_pipe[0] = -1;
     s->splice_pipe[1] = -1;
 
-    uint32_t main_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
-    if (raw_ring_init(&s->main_ring, sq_entries, main_flags, 0u) < 0) {
-        goto fail;
-    }
-
-    if (enable_latency_ring) {
-        /*
-         * latency_ring is polled via POLLIN on main_ring when parking, so do NOT
-         * set IORING_SETUP_DEFER_TASKRUN here (DEFER_TASKRUN holds completions in
-         * task_work until GETEVENTS on latency_ring itself, preventing POLLIN
-         * wakeup on main_ring). SINGLE_ISSUER still gives lockless single-thread SQ.
-         */
-        uint32_t lat_flags = IORING_SETUP_SINGLE_ISSUER;
-        if (raw_ring_init(&s->latency_ring, sq_entries, lat_flags, 0u) < 0) {
+    if (chosen_backend == SG_BACKEND_IO_URING) {
+        uint32_t main_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        if (raw_ring_init(&s->main_ring, sq_entries, main_flags, 0u) < 0) {
             goto fail;
+        }
+        if (enable_latency_ring) {
+            uint32_t lat_flags = IORING_SETUP_SINGLE_ISSUER;
+            if (raw_ring_init(&s->latency_ring, sq_entries, lat_flags, 0u) < 0) {
+                goto fail;
+            }
+        }
+        if (enable_poll_ring) {
+            uint32_t poll_flags = IORING_SETUP_IOPOLL | IORING_SETUP_SINGLE_ISSUER;
+            if (raw_ring_init(&s->poll_ring, sq_entries, poll_flags, IORING_SETUP_IOPOLL) < 0) {
+                goto fail;
+            }
         }
     }
 
-    if (enable_poll_ring) {
-        uint32_t poll_flags = IORING_SETUP_IOPOLL | IORING_SETUP_SINGLE_ISSUER;
-        if (raw_ring_init(&s->poll_ring, sq_entries, poll_flags, IORING_SETUP_IOPOLL) < 0) {
-            goto fail;
-        }
-    }
-
-    /* RX arena + PBUF_RING (partitioned cleanly between main_ring and latency_ring). */
+    /* RX arena (+ PBUF_RING on io_uring, or software free-stack on epoll / linux-aio). */
     if (rx_count > 0u) {
         uint32_t rsz = (rx_size == 0u) ? 4096u : rx_size;
         uint32_t main_cnt = rx_count;
@@ -655,12 +520,14 @@ uint64_t sg_ring_create(uint32_t sq_entries,
         s->lat_rx_count = lat_cnt;
         s->rx_total = total_rx;
 
-        if (raw_ring_setup_pbuf(&s->main_ring, s->rx_arena, rsz, 0u, main_cnt) < 0) {
-            goto fail;
-        }
-        if (enable_latency_ring && lat_cnt > 0u) {
-            if (raw_ring_setup_pbuf(&s->latency_ring, s->rx_arena, rsz, main_cnt, lat_cnt) < 0) {
+        if (chosen_backend == SG_BACKEND_IO_URING) {
+            if (raw_ring_setup_pbuf(&s->main_ring, s->rx_arena, rsz, 0u, main_cnt) < 0) {
                 goto fail;
+            }
+            if (enable_latency_ring && lat_cnt > 0u) {
+                if (raw_ring_setup_pbuf(&s->latency_ring, s->rx_arena, rsz, main_cnt, lat_cnt) < 0) {
+                    goto fail;
+                }
             }
         }
     }
@@ -740,25 +607,27 @@ uint64_t sg_ring_create(uint32_t sq_entries,
         s->dma_free_top = dma_count;
     }
 
-    /* Sparse fixed file table */
+    /* Sparse fixed file table (kernel-registered on io_uring, software fd map on epoll/linux-aio) */
     if (fixed_files_cap > 0u) {
-        int32_t *neg_fds = (int32_t *)malloc(fixed_files_cap * sizeof(int32_t));
-        if (neg_fds == NULL) {
-            goto fail;
-        }
-        for (uint32_t i = 0; i < fixed_files_cap; i++) {
-            neg_fds[i] = -1;
-        }
-        int rc = raw_ring_register_files_empty(&s->main_ring, neg_fds, fixed_files_cap);
-        if (rc == 0 && s->latency_ring.active) {
-            rc = raw_ring_register_files_empty(&s->latency_ring, neg_fds, fixed_files_cap);
-        }
-        if (rc == 0 && s->poll_ring.active) {
-            rc = raw_ring_register_files_empty(&s->poll_ring, neg_fds, fixed_files_cap);
-        }
-        free(neg_fds);
-        if (rc < 0) {
-            goto fail;
+        if (chosen_backend == SG_BACKEND_IO_URING) {
+            int32_t *neg_fds = (int32_t *)malloc(fixed_files_cap * sizeof(int32_t));
+            if (neg_fds == NULL) {
+                goto fail;
+            }
+            for (uint32_t i = 0; i < fixed_files_cap; i++) {
+                neg_fds[i] = -1;
+            }
+            int rc = raw_ring_register_files_empty(&s->main_ring, neg_fds, fixed_files_cap);
+            if (rc == 0 && s->latency_ring.active) {
+                rc = raw_ring_register_files_empty(&s->latency_ring, neg_fds, fixed_files_cap);
+            }
+            if (rc == 0 && s->poll_ring.active) {
+                rc = raw_ring_register_files_empty(&s->poll_ring, neg_fds, fixed_files_cap);
+            }
+            free(neg_fds);
+            if (rc < 0) {
+                goto fail;
+            }
         }
 
         s->fixed_files_cap = fixed_files_cap;
@@ -775,17 +644,27 @@ uint64_t sg_ring_create(uint32_t sq_entries,
         s->file_free_top = fixed_files_cap;
     }
 
-    /* Reusable pipe pair for IORING_OP_SPLICE */
+    /* Reusable pipe pair for zero-copy splice */
     if (pipe2(s->splice_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
         goto fail;
     }
 
-    /* Shared template msghdr for IORING_OP_RECVMSG with IOSQE_BUFFER_SELECT */
+    /* Shared template msghdr for RECVMSG */
     memset(&s->recvmsg_tmpl, 0, sizeof(s->recvmsg_tmpl));
     s->recvmsg_tmpl.msg_namelen = (socklen_t)sizeof(struct sockaddr_storage);
     s->recvmsg_tmpl.msg_controllen = SG_CMSG_CAP;
     s->recvmsg_tmpl.msg_iov = NULL;
     s->recvmsg_tmpl.msg_iovlen = 0;
+
+    if (chosen_backend == SG_BACKEND_EPOLL) {
+        if (sg_epoll_init(s, sq_entries) < 0) {
+            goto fail;
+        }
+    } else if (chosen_backend == SG_BACKEND_LINUX_AIO) {
+        if (sg_aio_init(s, sq_entries) < 0) {
+            goto fail;
+        }
+    }
 
     return (uint64_t)(uintptr_t)s;
 
@@ -794,10 +673,72 @@ fail:
     return 0;
 }
 
+uint64_t sg_ring_create_backend(uint32_t backend,
+                                uint32_t sq_entries,
+                                uint32_t rx_count, uint32_t rx_size,
+                                uint32_t tx_small_count, uint32_t tx_small_size,
+                                uint32_t tx_large_count, uint32_t tx_large_size,
+                                uint32_t dma_count, uint32_t dma_size,
+                                uint32_t fixed_files_cap,
+                                bool enable_latency_ring,
+                                bool enable_poll_ring) {
+    uint32_t target = resolve_env_backend(backend);
+    if (target != SG_BACKEND_AUTO) {
+        return ring_create_single_backend(target, sq_entries, rx_count, rx_size,
+                                          tx_small_count, tx_small_size,
+                                          tx_large_count, tx_large_size,
+                                          dma_count, dma_size, fixed_files_cap,
+                                          enable_latency_ring, enable_poll_ring);
+    }
+    /* Seastar-style auto fallback chain: io_uring -> linux-aio -> epoll */
+    static const uint32_t order[3] = {
+        SG_BACKEND_IO_URING,
+        SG_BACKEND_LINUX_AIO,
+        SG_BACKEND_EPOLL,
+    };
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint64_t r = ring_create_single_backend(order[i], sq_entries, rx_count, rx_size,
+                                                tx_small_count, tx_small_size,
+                                                tx_large_count, tx_large_size,
+                                                dma_count, dma_size, fixed_files_cap,
+                                                enable_latency_ring, enable_poll_ring);
+        if (r != 0u) {
+            return r;
+        }
+    }
+    return 0u;
+}
+
+uint64_t sg_ring_create(uint32_t sq_entries,
+                        uint32_t rx_count, uint32_t rx_size,
+                        uint32_t tx_small_count, uint32_t tx_small_size,
+                        uint32_t tx_large_count, uint32_t tx_large_size,
+                        uint32_t dma_count, uint32_t dma_size,
+                        uint32_t fixed_files_cap,
+                        bool enable_latency_ring,
+                        bool enable_poll_ring) {
+    return sg_ring_create_backend(SG_BACKEND_AUTO, sq_entries, rx_count, rx_size,
+                                  tx_small_count, tx_small_size,
+                                  tx_large_count, tx_large_size,
+                                  dma_count, dma_size, fixed_files_cap,
+                                  enable_latency_ring, enable_poll_ring);
+}
+
+uint32_t sg_ring_backend(uint64_t ring) {
+    sg_shard_ring_t *s = as_shard(ring);
+    return (s != NULL) ? s->backend : SG_BACKEND_AUTO;
+}
+
 void sg_ring_destroy(uint64_t ring) {
     sg_shard_ring_t *s = as_shard(ring);
     if (s == NULL) {
         return;
+    }
+
+    if (s->backend == SG_BACKEND_EPOLL) {
+        sg_epoll_destroy(s);
+    } else if (s->backend == SG_BACKEND_LINUX_AIO) {
+        sg_aio_destroy(s);
     }
 
     raw_ring_destroy(&s->poll_ring);
@@ -994,6 +935,10 @@ int32_t sg_rx_read(uint64_t ring, uint16_t rx_id, uint32_t offset, sg_sl_u8 dst)
 void sg_rx_recycle(uint64_t ring, uint16_t rx_id) {
     sg_shard_ring_t *s = as_shard(ring);
     if (s == NULL || rx_id >= s->rx_total) {
+        return;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        sg_rx_push_free(s, rx_id);
         return;
     }
 
@@ -1487,8 +1432,26 @@ int32_t sg_dma_write(uint64_t ring, uint16_t dma_id, uint32_t offset, sg_csl_u8 
 
 int32_t sg_submit_accept(uint64_t ring, uint32_t target_ring, int32_t listen_fd,
                          bool listen_fixed, bool multishot, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
-    if (r == NULL || listen_fd < 0) {
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || listen_fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, listen_fd, listen_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_ACCEPT;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->multishot = multishot ? 1u : 0u;
+        op->poll_mask = POLLIN;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
     int32_t err = 0;
@@ -1510,8 +1473,7 @@ int32_t sg_submit_accept(uint64_t ring, uint32_t target_ring, int32_t listen_fd,
 int32_t sg_submit_connect(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                           uint8_t family, sg_csl_u8 ip, uint16_t port, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    sg_raw_ring_t *r = select_ring(s, target_ring);
-    if (r == NULL || fd < 0) {
+    if (s == NULL || fd < 0) {
         return -EINVAL;
     }
 
@@ -1520,6 +1482,29 @@ int32_t sg_submit_connect(uint64_t ring, uint32_t target_ring, int32_t fd, bool 
     int32_t rc = fill_sockaddr(family, ip, port, &tmp, &slen);
     if (rc < 0) {
         return rc;
+    }
+
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        uint32_t slot = s->connect_addr_cursor++ & SG_CONNECT_POOL_MSK;
+        s->connect_addrs[slot] = tmp;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_CONNECT;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->poll_mask = POLLOUT;
+        op->connect_addr_idx = slot;
+        op->connect_addr_len = slen;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
+        return -EINVAL;
     }
 
     int32_t err = 0;
@@ -1542,8 +1527,27 @@ int32_t sg_submit_connect(uint64_t ring, uint32_t target_ring, int32_t fd, bool 
 
 int32_t sg_submit_recv(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                        bool multishot, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
-    if (r == NULL || fd < 0 || !r->pbuf_registered) {
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        if (s->rx_total == 0u) return -EINVAL;
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_RECV;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->multishot = multishot ? 1u : 0u;
+        op->poll_mask = POLLIN;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL || !r->pbuf_registered) {
         return -EINVAL;
     }
     int32_t err = 0;
@@ -1568,13 +1572,33 @@ int32_t sg_submit_send(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_
                        uint16_t tx_id, uint32_t offset, uint32_t len, uint8_t flags,
                        uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    sg_raw_ring_t *r = select_ring(s, target_ring);
     uint8_t *base = NULL;
     uint32_t cap = 0u;
-    if (r == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, &base, &cap, NULL)) {
+    if (s == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, &base, &cap, NULL)) {
         return -EINVAL;
     }
     if (offset > cap || len > cap - offset) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_SEND;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->tx_id = tx_id;
+        op->offset = offset;
+        op->len = len;
+        op->send_flags = flags;
+        op->poll_mask = POLLOUT;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1596,12 +1620,30 @@ int32_t sg_submit_send(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_
 int32_t sg_submit_send_iov(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                            uint16_t tx_id, uint8_t flags, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    sg_raw_ring_t *r = select_ring(s, target_ring);
     sg_tx_desc_t *desc = NULL;
-    if (r == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, NULL, NULL, &desc)) {
+    if (s == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, NULL, NULL, &desc)) {
         return -EINVAL;
     }
     if (desc->iov_count == 0u || desc->iov_count > SG_MAX_IOV) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_SEND_IOV;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->tx_id = tx_id;
+        op->send_flags = flags;
+        op->poll_mask = POLLOUT;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1628,8 +1670,28 @@ int32_t sg_submit_send_iov(uint64_t ring, uint32_t target_ring, int32_t fd, bool
 int32_t sg_submit_recvmsg(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                           bool multishot, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        if (s->rx_total == 0u) return -EINVAL;
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_RECVMSG;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        /* Match io_uring multishot recvmsg contract */
+        (void)multishot;
+        op->multishot = 1u;
+        op->poll_mask = POLLIN;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
     sg_raw_ring_t *r = select_ring(s, target_ring);
-    if (r == NULL || fd < 0 || !r->pbuf_registered) {
+    if (r == NULL || !r->pbuf_registered) {
         return -EINVAL;
     }
 
@@ -1660,14 +1722,33 @@ int32_t sg_submit_recvmsg(uint64_t ring, uint32_t target_ring, int32_t fd, bool 
 int32_t sg_submit_sendmsg(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                           uint16_t tx_id, uint32_t len, uint8_t flags, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    sg_raw_ring_t *r = select_ring(s, target_ring);
     uint8_t *base = NULL;
     uint32_t cap = 0u;
     sg_tx_desc_t *desc = NULL;
-    if (r == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, &base, &cap, &desc)) {
+    if (s == NULL || fd < 0 || !resolve_tx_buf(s, tx_id, &base, &cap, &desc)) {
         return -EINVAL;
     }
     if (len > cap) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_SENDMSG;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->tx_id = tx_id;
+        op->len = len;
+        op->send_flags = flags;
+        op->poll_mask = POLLOUT;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1699,9 +1780,31 @@ int32_t sg_submit_splice(uint64_t ring, uint32_t target_ring,
                          int32_t sock_fd, bool sock_fixed, uint32_t len,
                          uint64_t mid_ud, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    sg_raw_ring_t *r = select_ring(s, target_ring);
-    if (r == NULL || file_fd < 0 || sock_fd < 0 ||
+    if (s == NULL || file_fd < 0 || sock_fd < 0 ||
         s->splice_pipe[0] < 0 || s->splice_pipe[1] < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfile = sg_resolve_fd(s, file_fd, file_fixed);
+        int32_t rsock = sg_resolve_fd(s, sock_fd, sock_fixed);
+        if (rfile < 0) return rfile;
+        if (rsock < 0) return rsock;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_SPLICE;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->file_fd = rfile;
+        op->file_off = file_off;
+        op->fd = rsock;
+        op->len = len;
+        op->poll_mask = POLLOUT;
+        op->splice_mid_ud = mid_ud;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1739,8 +1842,26 @@ int32_t sg_submit_splice(uint64_t ring, uint32_t target_ring,
 int32_t sg_submit_disk_read(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                             uint16_t dma_id, uint64_t offset, uint32_t len, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0 || dma_id >= s->dma_count || len > s->dma_size) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_DISK_READ;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->dma_id = dma_id;
+        op->file_off = offset;
+        op->len = len;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
     sg_raw_ring_t *r = select_ring(s, target_ring);
-    if (r == NULL || fd < 0 || dma_id >= s->dma_count || len > s->dma_size) {
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1762,8 +1883,26 @@ int32_t sg_submit_disk_read(uint64_t ring, uint32_t target_ring, int32_t fd, boo
 int32_t sg_submit_disk_write(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                              uint16_t dma_id, uint64_t offset, uint32_t len, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0 || dma_id >= s->dma_count || len > s->dma_size) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_DISK_WRITE;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->dma_id = dma_id;
+        op->file_off = offset;
+        op->len = len;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
     sg_raw_ring_t *r = select_ring(s, target_ring);
-    if (r == NULL || fd < 0 || dma_id >= s->dma_count || len > s->dma_size) {
+    if (r == NULL) {
         return -EINVAL;
     }
 
@@ -1784,8 +1923,25 @@ int32_t sg_submit_disk_write(uint64_t ring, uint32_t target_ring, int32_t fd, bo
 
 int32_t sg_submit_fsync(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed,
                         bool datasync, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
-    if (r == NULL || fd < 0) {
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t rfd = sg_resolve_fd(s, fd, is_fixed);
+        if (rfd < 0) return rfd;
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_FSYNC;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = rfd;
+        op->datasync = datasync ? 1u : 0u;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
     int32_t err = 0;
@@ -1803,8 +1959,24 @@ int32_t sg_submit_fsync(uint64_t ring, uint32_t target_ring, int32_t fd, bool is
 
 int32_t sg_submit_poll_add(uint64_t ring, uint32_t target_ring, int32_t fd,
                            uint32_t poll_mask, bool multishot, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
-    if (r == NULL || fd < 0) {
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend != SG_BACKEND_IO_URING) {
+        int32_t idx = sg_op_alloc(s);
+        if (idx < 0) return idx;
+        sg_pending_op_t *op = &s->ops[idx];
+        op->kind = SG_OP_POLL_ADD;
+        op->target_ring = sg_normalize_target_ring(s, target_ring);
+        op->fd = fd;
+        op->poll_mask = poll_mask;
+        op->multishot = multishot ? 1u : 0u;
+        op->user_data = user_data;
+        return soft_enqueue_op(s, (uint32_t)idx);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
     int32_t err = 0;
@@ -1823,7 +1995,17 @@ int32_t sg_submit_poll_add(uint64_t ring, uint32_t target_ring, int32_t fd,
 }
 
 int32_t sg_submit_cancel(uint64_t ring, uint32_t target_ring, uint64_t target_ud, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL) {
+        return -EINVAL;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_cancel(s, target_ring, target_ud, user_data);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_cancel(s, target_ring, target_ud, user_data);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
     if (r == NULL) {
         return -EINVAL;
     }
@@ -1839,8 +2021,18 @@ int32_t sg_submit_cancel(uint64_t ring, uint32_t target_ring, uint64_t target_ud
 }
 
 int32_t sg_submit_close(uint64_t ring, uint32_t target_ring, int32_t fd, bool is_fixed, uint64_t user_data) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
-    if (r == NULL || fd < 0) {
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL || fd < 0) {
+        return -EINVAL;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_close_fd(s, target_ring, fd, is_fixed, user_data);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_close_fd(s, target_ring, fd, is_fixed, user_data);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
+    if (r == NULL) {
         return -EINVAL;
     }
     int32_t err = 0;
@@ -1863,7 +2055,16 @@ int32_t sg_submit_close(uint64_t ring, uint32_t target_ring, int32_t fd, bool is
 
 int32_t sg_arm_latency_poll(uint64_t ring, uint64_t user_data) {
     sg_shard_ring_t *s = as_shard(ring);
-    if (s == NULL || !s->main_ring.active || !s->latency_ring.active || s->latency_ring.fd < 0) {
+    if (s == NULL) {
+        return -ENOENT;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_arm_latency_poll(s, user_data);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_arm_latency_poll(s, user_data);
+    }
+    if (!s->main_ring.active || !s->latency_ring.active || s->latency_ring.fd < 0) {
         return -ENOENT;
     }
     return sg_submit_poll_add(ring, SG_RING_MAIN, s->latency_ring.fd, POLLIN, false, user_data);
@@ -1872,7 +2073,17 @@ int32_t sg_arm_latency_poll(uint64_t ring, uint64_t user_data) {
 /* ---- Zero-syscall CQ check, reaping, and timed wait ---- */
 
 bool sg_ring_has_cqes(uint64_t ring, uint32_t target_ring) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL) {
+        return false;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_has_cqes(s, target_ring);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_has_cqes(s, target_ring);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
     if (r == NULL) {
         return false;
     }
@@ -1886,7 +2097,17 @@ bool sg_ring_has_cqes(uint64_t ring, uint32_t target_ring) {
 }
 
 int32_t sg_ring_submit(uint64_t ring, uint32_t target_ring) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL) {
+        return -EINVAL;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_submit(s, target_ring);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_submit(s, target_ring);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
     if (r == NULL) {
         return -EINVAL;
     }
@@ -1946,7 +2167,17 @@ static int32_t raw_ring_reap(sg_raw_ring_t *r,
 int32_t sg_ring_reap(uint64_t ring, uint32_t target_ring,
                      sg_sl_u64 out_ud, sg_sl_i32 out_res,
                      sg_sl_u32 out_flags, sg_sl_u16 out_bid) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL) {
+        return -EINVAL;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_reap(s, target_ring, out_ud, out_res, out_flags, out_bid);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_reap(s, target_ring, out_ud, out_res, out_flags, out_bid);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
     if (r == NULL) {
         return -EINVAL;
     }
@@ -1962,7 +2193,19 @@ int32_t sg_ring_submit_and_wait(uint64_t ring, uint32_t target_ring,
                                 uint32_t min_complete, uint64_t timeout_ns,
                                 sg_sl_u64 out_ud, sg_sl_i32 out_res,
                                 sg_sl_u32 out_flags, sg_sl_u16 out_bid) {
-    sg_raw_ring_t *r = select_ring(as_shard(ring), target_ring);
+    sg_shard_ring_t *s = as_shard(ring);
+    if (s == NULL) {
+        return -EINVAL;
+    }
+    if (s->backend == SG_BACKEND_EPOLL) {
+        return sg_epoll_submit_and_wait(s, target_ring, min_complete, timeout_ns,
+                                        out_ud, out_res, out_flags, out_bid);
+    }
+    if (s->backend == SG_BACKEND_LINUX_AIO) {
+        return sg_aio_submit_and_wait(s, target_ring, min_complete, timeout_ns,
+                                      out_ud, out_res, out_flags, out_bid);
+    }
+    sg_raw_ring_t *r = select_ring(s, target_ring);
     if (r == NULL) {
         return -EINVAL;
     }
