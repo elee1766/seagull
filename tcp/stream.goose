@@ -2,7 +2,7 @@
 // (slice_pool<u8>, 0 bytes when idle).
 namespace seagull_tcp;
 import std;
-import seagull from "../seagull";
+import seagull;
 
 // ---- Pure sans-I/O helpers ----
 

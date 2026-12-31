@@ -8,8 +8,8 @@
 import std;
 import os;
 import slot_pool;
-import seagull     from "../packages/seagull";
-import seagull_tcp from "../packages/seagull_tcp";
+import seagull from "..";
+import seagull.tcp;
 
 const IO_TIMEOUT_MS:   u32 = 10000;
 const SELF_TEST_BYTES: i64 = 32768;

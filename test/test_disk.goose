@@ -6,8 +6,8 @@
 //    - Zero-copy Goose to_bytes/from_bytes persistence of a variable-mode enum array
 //    - Clean unlink and zero DMA slab leaks.
 import std;
-import seagull      from "../../seagull";
-import seagull_disk from "..";
+import seagull from "..";
+import seagull.disk;
 
 namespace d = seagull_disk;
 

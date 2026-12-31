@@ -1,7 +1,7 @@
 // Unit tests for seagull_quic wire codec (RFC 9000) and recovery/CC (RFC 9002).
-import seagull      from "../../seagull";
-import seagull_udp  from "../../seagull_udp";
-import seagull_quic from "..";
+import seagull from "..";
+import seagull.udp;
+import seagull.quic;
 
 namespace q = seagull_quic;
 

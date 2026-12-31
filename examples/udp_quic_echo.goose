@@ -6,9 +6,9 @@
 //   - Multishot IORING_OP_RECVMSG + GRO segment loop (dgram_gro_count / dgram_gro_segment)
 //   - Pipelined UDP_SEGMENT GSO echo responses preserving peer, PKTINFO local_ip, and ECN
 import std;
-import seagull     from "../packages/seagull";
+import seagull from "..";
 import seagull.shard;
-import seagull_udp from "../packages/seagull_udp";
+import seagull.udp;
 
 const LISTEN_PORT:           u16 = 4433;
 const MAX_SHARDS:            u32 = 4;

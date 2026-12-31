@@ -3,8 +3,8 @@
 import std;
 import os;
 import slot_pool;
-import seagull     from "../../seagull";
-import seagull_tcp from "..";
+import seagull from "..";
+import seagull.tcp;
 
 const TEST_TIMEOUT_MS: u32 = 5000;
 const SPLICE_SIZE:     i64 = 16384;

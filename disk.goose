@@ -2,8 +2,8 @@
 // zero-copy Goose to_bytes/from_bytes persistence, and dual-cost fair_queue scheduler.
 namespace seagull_disk;
 import std;
-import seagull from "../seagull";
-import fair_queue;
+import seagull;
+import disk.fair_queue;
 
 const DMA_ALIGN: u32 = 4096;
 

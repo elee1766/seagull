@@ -2,8 +2,8 @@
 // zero-copy splice, outbound connect, and buffered framing).
 namespace seagull_tcp;
 import std;
-import seagull from "../seagull";
-import stream;
+import seagull;
+import tcp.stream;
 
 const DEFAULT_BACKLOG:  i32 = 4096;
 const SPLICE_CHUNK_MAX: u32 = 65536;

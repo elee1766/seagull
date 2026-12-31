@@ -7,9 +7,9 @@
 //      server receives all 3 packets (handling GRO or separate datagrams),
 //      decodes OneRtt + QuicFrame.Stream, verifies 100% byte-for-byte reassembly
 import std;
-import seagull      from "../../seagull";
-import seagull_udp  from "../../seagull_udp";
-import seagull_quic from "..";
+import seagull from "..";
+import seagull.udp;
+import seagull.quic;
 
 namespace q = seagull_quic;
 

@@ -5,11 +5,11 @@
 /examples/*
 !/examples/*.goose
 !/examples/*.build
-/packages/*/test/c_*_test
-/packages/*/test/test_*
-!/packages/*/test/*.c
-!/packages/*/test/*.goose
-!/packages/*/test/*.build
+/test/c_*_test
+/test/test_*
+!/test/*.c
+!/test/*.goose
+!/test/*.build
 
 # Generated C & local build artifacts
 *.c.gen

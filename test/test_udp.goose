@@ -4,8 +4,8 @@
 //   3. UDP_GSO burst (gso_size=600, 1800 bytes -> 3 x 600-byte segments)
 //   4. Pure sans-I/O dgram_gro_count / dgram_gro_segment math on synthetic DgramMeta
 import std;
-import seagull     from "../../seagull";
-import seagull_udp from "..";
+import seagull from "..";
+import seagull.udp;
 
 fn zero_meta() -> seagull::DgramMeta {
     return seagull::DgramMeta {

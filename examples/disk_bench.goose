@@ -2,8 +2,8 @@
 // Uses io_uring fixed files, 4 KiB-aligned DMA slabs, latency_ring hot reads,
 // and fair_queue dual-cost accounting across concurrent pipelined workers.
 import std;
-import seagull      from "../packages/seagull";
-import seagull_disk from "../packages/seagull_disk";
+import seagull from "..";
+import seagull.disk;
 
 namespace d = seagull_disk;
 

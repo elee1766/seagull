@@ -5,7 +5,7 @@
 // shard steering, and pure sans-I/O UDP GRO segment iteration helpers.
 namespace seagull_udp;
 import std;
-import seagull from "../seagull";
+import seagull;
 
 const DEFAULT_MTU: u16 = 1200;
 

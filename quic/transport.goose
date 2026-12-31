@@ -2,10 +2,10 @@
 // burst transport layered on seagull core, seagull_udp, wire, and recovery.
 namespace seagull_quic;
 import std;
-import seagull     from "../seagull";
-import seagull_udp from "../seagull_udp";
-import wire;
-import recovery;
+import seagull;
+import udp;
+import quic.wire;
+import quic.recovery;
 
 const QUIC_DEFAULT_PN_LEN: u8  = 4;
 const QUIC_MAX_UDP_GSO:    i64 = 65507;
