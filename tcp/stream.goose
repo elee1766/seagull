@@ -77,39 +77,91 @@ fn find_bytes(haystack: const u8[:], needle: const u8[:]) -> i64 {
     return -1;
 }
 
-// Internal helper: copy excess bytes from an RX PBUF_RING buffer into c.residual.
+// Internal helper: copy excess bytes directly from zero-copy RX slice into c's residual slab.
 fn stash_rx_residual(c: seagull::Conn&, rx_id: u16, rx_off: u32, excess: i64) {
     if excess <= 0 {
         return;
     }
-    var tail: u8[>..] = [];
-    push_n(tail, 0 as u8, excess);
-    let got = seagull::rx_read(c.ring, rx_id, rx_off, tail[..]);
-    if got > 0 {
-        seagull::conn_set_residual(c, tail[..got]);
+    let tail = seagull::rx_slice(rx_id, rx_off, excess as u32);
+    if tail.len > 0 {
+        seagull::conn_set_residual(c, tail);
     }
 }
 
-// Internal helper: shift c.residual forward by `consumed` bytes without aliasing
-// the backing slice_pool across reallocation.
-fn consume_residual(c: seagull::Conn&, consumed: i64) {
-    let rlen = c.residual.len;
-    if consumed >= rlen {
-        seagull::conn_clear_residual(c);
-        return;
+// Non-yielding zero-copy helpers reading directly from Goose-owned RX arena / residual slab.
+inline fn rx_copy_out(rx_id: u16, rx_off: u32, dst: u8[:]) -> bool {
+    let src = seagull::rx_slice(rx_id, rx_off, dst.len as u32);
+    if src.len < dst.len {
+        return false;
     }
-    var tail: u8[>..] = [];
-    tail.append(c.residual[consumed..rlen]);
-    seagull::conn_set_residual(c, tail[..]);
+    dst.copy_from(src);
+    return true;
 }
 
-// ---- Coroutine buffered framing over PBUF_RING + Conn.residual ----
+inline fn rx_first_byte(rx_id: u16) -> u8, bool {
+    let src = seagull::rx_slice(rx_id, 0, 1);
+    if src.len < 1 {
+        return 0, false;
+    }
+    return src[0], true;
+}
 
-// Reads exactly `dst.len` bytes into `dst`, draining `c.residual` first and
-// looping `Wait.Recv` over `PBUF_RING`. Any excess bytes from the final chunk
-// are saved in `c.residual` and `rx_id` is recycled immediately.
+inline fn drain_residual_exact(c: seagull::Conn&, dst: u8[:]) -> i64 {
+    let res = seagull::conn_residual(c);
+    if res.len == 0 {
+        return 0;
+    }
+    if res.len >= dst.len {
+        dst.copy_from(res[..dst.len]);
+        seagull::conn_consume_residual(c, dst.len);
+        return dst.len;
+    }
+    let n = res.len;
+    dst[..n].copy_from(res);
+    seagull::conn_clear_residual(c);
+    return n;
+}
+
+// Returns `(len, status)`: status 1 = found delim in residual, 0 = copied partial residual, -1 = exceeded limit.
+inline fn drain_residual_until(c: seagull::Conn&, delim: const u8[:], out_buf: u8[:], limit: i64) -> i64, i32 {
+    let res = seagull::conn_residual(c);
+    if res.len == 0 {
+        return 0, 0;
+    }
+    let rlen = res.len;
+    let scan_len = if rlen < limit { rlen } else { limit };
+    let pos = find_bytes(res[..scan_len], delim);
+    if pos >= 0 {
+        let msg_len = pos + delim.len;
+        out_buf[..msg_len].copy_from(res[..msg_len]);
+        seagull::conn_consume_residual(c, msg_len);
+        return msg_len, 1;
+    }
+    if rlen >= limit {
+        return 0, -1;
+    }
+    out_buf[..rlen].copy_from(res);
+    seagull::conn_clear_residual(c);
+    return rlen, 0;
+}
+
+inline fn pop_residual_byte(c: seagull::Conn&) -> u8, bool {
+    let res = seagull::conn_residual(c);
+    if res.len == 0 {
+        return 0, false;
+    }
+    let b = res[0];
+    seagull::conn_consume_residual(c, 1);
+    return b, true;
+}
+
+// ---- Coroutine buffered framing over zero-copy PBUF_RING + flat residual slab ----
+
+// Reads exactly `dst.len` bytes into `dst`, draining residual first and
+// looping `Wait.Recv` over zero-copy `rx_slice`. Any excess bytes from the final
+// chunk are saved in residual and `rx_id` is recycled immediately.
 coro fn recv_exact(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     dst: u8[:],
     timeout_ms: u32,
 ) -> bool resume seagull::Event {
@@ -118,21 +170,9 @@ coro fn recv_exact(
         return true;
     }
 
-    var filled: i64 = 0;
-    if c.residual.len > 0 {
-        let rlen = c.residual.len;
-        if rlen >= need {
-            for i in need {
-                dst[i] = c.residual[i];
-            }
-            consume_residual(c, need);
-            return true;
-        }
-        for i in rlen {
-            dst[i] = c.residual[i];
-        }
-        filled = rlen;
-        seagull::conn_clear_residual(c);
+    var filled: i64 = drain_residual_exact(c, dst);
+    if filled >= need {
+        return true;
     }
 
     while filled < need {
@@ -160,8 +200,7 @@ coro fn recv_exact(
 
         let want = need - filled;
         let take_n = if avail < want { avail } else { want };
-        let got = seagull::rx_read(c.ring, rx_id, 0, dst[filled..filled + take_n]);
-        if got < take_n {
+        if !rx_copy_out(rx_id, 0, dst[filled..filled + take_n]) {
             seagull::rx_recycle(c.ring, rx_id);
             seagull::shard_metrics.rx_recycled += 1;
             return false;
@@ -180,9 +219,9 @@ coro fn recv_exact(
 
 // Reads bytes until `delim` is found (up to `min(max_len, out_buf.len)` bytes),
 // copying the message including `delim` into `out_buf`, saving any trailing tail
-// bytes into `c.residual`, and returning `(msg_len, true)`.
+// bytes into residual, and returning `(msg_len, true)`.
 coro fn recv_until(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     delim: const u8[:],
     out_buf: u8[:],
     max_len: i64,
@@ -196,28 +235,14 @@ coro fn recv_until(
         return 0, false;
     }
 
-    var filled: i64 = 0;
-    if c.residual.len > 0 {
-        let rlen = c.residual.len;
-        let scan_len = if rlen < limit { rlen } else { limit };
-        let pos = find_bytes(c.residual[..scan_len], delim);
-        if pos >= 0 {
-            let msg_len = pos + delim.len;
-            for i in msg_len {
-                out_buf[i] = c.residual[i];
-            }
-            consume_residual(c, msg_len);
-            return msg_len, true;
-        }
-        if rlen >= limit {
-            return 0, false;
-        }
-        for i in rlen {
-            out_buf[i] = c.residual[i];
-        }
-        filled = rlen;
-        seagull::conn_clear_residual(c);
+    let r_n, r_st = drain_residual_until(c, delim, out_buf, limit);
+    if r_st == 1 {
+        return r_n, true;
     }
+    if r_st < 0 {
+        return 0, false;
+    }
+    var filled: i64 = r_n;
 
     loop {
         if filled >= limit {
@@ -247,8 +272,7 @@ coro fn recv_until(
 
         let space = limit - filled;
         let copy_n = if avail < space { avail } else { space };
-        let got = seagull::rx_read(c.ring, rx_id, 0, out_buf[filled..filled + copy_n]);
-        if got < copy_n {
+        if !rx_copy_out(rx_id, 0, out_buf[filled..filled + copy_n]) {
             seagull::rx_recycle(c.ring, rx_id);
             seagull::shard_metrics.rx_recycled += 1;
             return 0, false;
@@ -282,16 +306,15 @@ coro fn recv_until(
     }
 }
 
-// Reads a single byte from `c.residual` or `PBUF_RING`, preserving any extra
-// bytes in `c.residual`.
+// Reads a single byte from residual or zero-copy `rx_slice`, preserving any extra
+// bytes in residual.
 coro fn recv_byte(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     timeout_ms: u32,
 ) -> u8, bool resume seagull::Event {
-    if c.residual.len > 0 {
-        let b = c.residual[0];
-        consume_residual(c, 1);
-        return b, true;
+    let rb, rok = pop_residual_byte(c);
+    if rok {
+        return rb, true;
     }
 
     let ev = yield (seagull::Wait.Recv {
@@ -316,9 +339,8 @@ coro fn recv_byte(
         Cancel   => { return 0, false; },
     }
 
-    var one: u8[1] = [0];
-    let got = seagull::rx_read(c.ring, rx_id, 0, one[..]);
-    if got < 1 {
+    let b, ok = rx_first_byte(rx_id);
+    if !ok {
         seagull::rx_recycle(c.ring, rx_id);
         seagull::shard_metrics.rx_recycled += 1;
         return 0, false;
@@ -328,22 +350,22 @@ coro fn recv_byte(
     }
     seagull::rx_recycle(c.ring, rx_id);
     seagull::shard_metrics.rx_recycled += 1;
-    return one[0], true;
+    return b, true;
 }
 
 // Reads a standard 1..5 byte LEB128 signed 32-bit VarInt (Minecraft wire format)
-// using `c.residual` and `PBUF_RING`, preserving all trailing bytes cleanly.
+// using residual and zero-copy `rx_slice`, preserving all trailing bytes cleanly.
 coro fn recv_varint(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     timeout_ms: u32,
 ) -> i32, bool resume seagull::Event {
     var acc: u32 = 0;
     var shift: u32 = 0;
     loop {
         var b: u8 = 0;
-        if c.residual.len > 0 {
-            b = c.residual[0];
-            consume_residual(c, 1);
+        let rb, rok = pop_residual_byte(c);
+        if rok {
+            b = rb;
         } else {
             let ev = yield (seagull::Wait.Recv {
                 fd: c.fd,
@@ -367,14 +389,13 @@ coro fn recv_varint(
                 Cancel   => { return 0, false; },
             }
 
-            var one: u8[1] = [0];
-            let got = seagull::rx_read(c.ring, rx_id, 0, one[..]);
-            if got < 1 {
+            let fb, fok = rx_first_byte(rx_id);
+            if !fok {
                 seagull::rx_recycle(c.ring, rx_id);
                 seagull::shard_metrics.rx_recycled += 1;
                 return 0, false;
             }
-            b = one[0];
+            b = fb;
             if avail > 1 {
                 stash_rx_residual(c, rx_id, 1, avail - 1);
             }

@@ -259,22 +259,40 @@ fn test_latency_sched_group_and_zero_leaks() {
     assert(!seagull::sched_has_ready());
     assert(seagull::timer_active_count() == 0);
 
-    // Verify zero leaks across ring slabs and linear slot_pools prior to shutdown.
+    // Verify zero-copy Goose-owned TX & DMA slices align with C ring views.
     let ring = seagull::reactor.ring;
     assert(ring != 0);
+    let tx_raw = seagull::tx_alloc(ring, false);
+    assert(tx_raw >= 0);
+    let tx_id = tx_raw as u16;
+    let tx_s = seagull::tx_slice(tx_id);
+    assert(tx_s.len == 1024);
+    tx_s[0] = 0xAB;
+    tx_s[1] = 0xCD;
+    seagull::tx_free(ring, tx_id);
+
+    let dma_raw = seagull::dma_alloc(ring);
+    assert(dma_raw >= 0);
+    let dma_id = dma_raw as u16;
+    let dma_s = seagull::dma_slice(dma_id);
+    assert(dma_s.len == 4096);
+    dma_s[0] = 0x42;
+    var dma_chk: u8[1] = [0];
+    assert(seagull::dma_read(ring, dma_id, 0, dma_chk[..]) == 1 && dma_chk[0] == 0x42);
+    seagull::dma_free(ring, dma_id);
+
+    // Verify zero leaks across ring slabs and flat tables prior to shutdown.
     assert(seagull::tx_small_in_use(ring) == 0);
     assert(seagull::tx_large_in_use(ring) == 0);
     assert(seagull::dma_in_use(ring) == 0);
-    assert(seagull::conns.items.len - seagull::conns.free_slots.len == 0);
-    assert(seagull::rx_handles.items.len - seagull::rx_handles.free_slots.len == 0);
-    assert(seagull::tx_handles.items.len - seagull::tx_handles.free_slots.len == 0);
-    assert(seagull::dma_handles.items.len - seagull::dma_handles.free_slots.len == 0);
+    assert(seagull::conn_active_count() == 0);
+    assert(seagull::rx_queue_active_count() == 0);
 
     seagull::reactor_shutdown();
     assert(seagull::reactor.ring == 0);
     assert(seagull::timer_active_count() == 0);
-    assert(seagull::conns.items.len - seagull::conns.free_slots.len == 0);
-    print("  [ok] test 3: Latency.Matters(250us) yields=", t3_yields, " latency_poll_armed=true zero_leaks=ok");
+    assert(seagull::conn_active_count() == 0);
+    print("  [ok] test 3: Latency.Matters(250us) yields=", t3_yields, " latency_poll_armed=true zero_copy_arenas=ok zero_leaks=ok");
 }
 
 fn main() {

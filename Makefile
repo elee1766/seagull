@@ -22,6 +22,7 @@ build-goose:
 	$(GOOSE) build test/test_smp_metrics.goose
 	$(GOOSE) build test/test_reactor.goose
 	$(GOOSE) build test/test_shards.goose
+	$(GOOSE) build test/test_mt_reactor.goose
 	$(GOOSE) build test/test_tcp.goose
 	$(GOOSE) build test/test_udp.goose
 	$(GOOSE) build test/test_quic_transport.goose
@@ -45,6 +46,7 @@ test-host:
 	./test/c_uring_test
 	./test/test_reactor
 	./test/test_shards
+	./test/test_mt_reactor
 	./test/test_tcp
 	./test/test_udp
 	./test/test_quic_transport
@@ -58,7 +60,7 @@ test: test-sandbox test-host
 clean:
 	rm -f examples/workspace_smoke examples/tcp_echo examples/udp_quic_echo examples/static_splice examples/disk_bench \
 	      test/c_uring_test test/c_smp_test \
-	      test/test_smp_metrics test/test_reactor test/test_shards \
+	      test/test_smp_metrics test/test_reactor test/test_shards test/test_mt_reactor \
 	      test/test_tcp test/test_udp \
 	      test/test_quic_transport test/test_quic_wire \
 	      test/test_disk

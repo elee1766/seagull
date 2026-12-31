@@ -5,7 +5,7 @@ import seagull.timer;
 
 struct TaskSlot {
     id:    u32,
-    timer: seagull::TimerEntry&<u32 in seagull::timers.items>?,
+    timer: u32,
 }
 
 fn ms(v: u64) -> u64 {
@@ -26,9 +26,9 @@ fn test_l0_basic() {
     assert(seagull::timer_active_count() == 0);
     assert(seagull::timer_next_deadline_ns(ms(1000)) == 0);
 
-    let _t1 .= seagull::timer_arm(1, 10, 101);
-    let _t5 .= seagull::timer_arm(5, 20, 202);
-    let _t63 .= seagull::timer_arm(63, 30, 303);
+    let _t1 = seagull::timer_arm(1, 10, 101);
+    let _t5 = seagull::timer_arm(5, 20, 202);
+    let _t63 = seagull::timer_arm(63, 30, 303);
     assert(seagull::timer_active_count() == 3);
     assert(seagull::timer_next_deadline_ns(ms(1000)) == ms(1));
 
@@ -76,14 +76,14 @@ fn test_cascades_l1_l2_l3() {
     let base: u64 = 50;
     seagull::timer_init(ms(base));
 
-    let _t64 .= seagull::timer_arm(64, 1, 11);           // L1
-    let _t500 .= seagull::timer_arm(500, 2, 22);         // L1
-    let _t4095 .= seagull::timer_arm(4095, 5, 55);       // L1 upper boundary
-    let _t4096 .= seagull::timer_arm(4096, 6, 66);       // L2 lower boundary
-    let _t5000 .= seagull::timer_arm(5000, 3, 33);       // L2
-    let _t262143 .= seagull::timer_arm(262143, 7, 77);   // L2 upper boundary
-    let _t262144 .= seagull::timer_arm(262144, 8, 88);   // L3 lower boundary
-    let _t300000 .= seagull::timer_arm(300000, 4, 44);   // L3
+    let _t64 = seagull::timer_arm(64, 1, 11);           // L1
+    let _t500 = seagull::timer_arm(500, 2, 22);         // L1
+    let _t4095 = seagull::timer_arm(4095, 5, 55);       // L1 upper boundary
+    let _t4096 = seagull::timer_arm(4096, 6, 66);       // L2 lower boundary
+    let _t5000 = seagull::timer_arm(5000, 3, 33);       // L2
+    let _t262143 = seagull::timer_arm(262143, 7, 77);   // L2 upper boundary
+    let _t262144 = seagull::timer_arm(262144, 8, 88);   // L3 lower boundary
+    let _t300000 = seagull::timer_arm(300000, 4, 44);   // L3
     assert(seagull::timer_active_count() == 8);
     assert(seagull::timer_next_deadline_ns(ms(base)) == ms(64));
 
@@ -152,10 +152,10 @@ fn test_boundary_start_times() {
     // Start right before a level wrap: base = 63, arm 1, 63, 64, 4095.
     let base: u64 = 63;
     seagull::timer_init(ms(base));
-    let _a .= seagull::timer_arm(1, 1, 1);
-    let _b .= seagull::timer_arm(63, 2, 2);
-    let _c .= seagull::timer_arm(64, 3, 3);
-    let _d .= seagull::timer_arm(4095, 4, 4);
+    let _a = seagull::timer_arm(1, 1, 1);
+    let _b = seagull::timer_arm(63, 2, 2);
+    let _c = seagull::timer_arm(64, 3, 3);
+    let _d = seagull::timer_arm(4095, 4, 4);
 
     var slots: u32[>..] = [];
     var gens: u32[>..] = [];
@@ -177,10 +177,10 @@ fn test_cancel_and_same_bucket() {
 
     // Insert 4 timers in the exact same L0 bucket (delay = 10 ms):
     // list order (head -> tail): d -> c -> b -> a
-    let a .= seagull::timer_arm(10, 1, 10);
-    let b .= seagull::timer_arm(10, 2, 20);
-    let c .= seagull::timer_arm(10, 3, 30);
-    let d .= seagull::timer_arm(10, 4, 40);
+    let a = seagull::timer_arm(10, 1, 10);
+    let b = seagull::timer_arm(10, 2, 20);
+    let c = seagull::timer_arm(10, 3, 30);
+    let d = seagull::timer_arm(10, 4, 40);
     assert(seagull::timer_active_count() == 4);
 
     // Cancel middle (b), head (d), and idempotent re-cancel of b
@@ -204,22 +204,19 @@ fn test_cancel_and_same_bucket() {
     seagull::timer_cancel(c);
     assert(seagull::timer_active_count() == 0);
 
-    // Store TimerEntry& into a caller's base-relative pool reference field
-    var task = TaskSlot { id: 99, timer: null };
-    task.timer .= seagull::timer_arm(5000, 99, 1);
+    // Store flat u32 timer id into a caller's task struct
+    var task = TaskSlot { id: 99, timer: seagull::TIMER_NONE };
+    task.timer = seagull::timer_arm(5000, 99, 1);
     assert(seagull::timer_active_count() == 1);
-    let stored = task.timer;
-    assert(stored != null);
-    if stored {
-        seagull::timer_cancel(stored);
-    }
-    task.timer .= null;
+    assert(task.timer != seagull::TIMER_NONE);
+    seagull::timer_cancel(task.timer);
+    task.timer = seagull::TIMER_NONE;
     assert(seagull::timer_active_count() == 0);
     assert(seagull::timer_next_deadline_ns(ms(10)) == 0);
 
     // Cancel tail and sole remaining element in L2 bucket
-    let x .= seagull::timer_arm(5000, 5, 50);
-    let y .= seagull::timer_arm(5000, 6, 60);
+    let x = seagull::timer_arm(5000, 5, 50);
+    let y = seagull::timer_arm(5000, 6, 60);
     seagull::timer_cancel(x); // tail
     assert(seagull::timer_active_count() == 1);
     seagull::timer_cancel(y); // sole remaining element
@@ -233,11 +230,11 @@ fn test_next_deadline_cross_level_and_clamping() {
     // At t=50, arm L0 timer at +50 (deadline=100).
     // Earliest pending timer MUST be 74 (in L1), NOT 100 (in L0)!
     seagull::timer_init(ms(10));
-    let _l1 .= seagull::timer_arm(64, 1, 1);
+    let _l1 = seagull::timer_arm(64, 1, 1);
     var slots: u32[>..] = [];
     var gens: u32[>..] = [];
     assert(seagull::timer_tick(ms(50), slots, gens) == 0);
-    let _l0 .= seagull::timer_arm(50, 2, 2);
+    let _l0 = seagull::timer_arm(50, 2, 2);
     assert(seagull::timer_next_deadline_ns(ms(50)) == ms(24));
 
     // Sub-millisecond clamping: 73.8 ms -> remaining 0.2 ms clamps to 1_000_000 ns
@@ -252,7 +249,7 @@ fn test_zero_delay_and_slot_reuse() {
     seagull::timer_init(ms(500));
 
     // 0-delay timer fires immediately on same-ms tick
-    let _z .= seagull::timer_arm(0, 77, 777);
+    let _z = seagull::timer_arm(0, 77, 777);
     assert(seagull::timer_active_count() == 1);
     assert(seagull::timer_next_deadline_ns(ms(500)) == 1_000_000);
     var slots: u32[>..] = [];
@@ -261,13 +258,13 @@ fn test_zero_delay_and_slot_reuse() {
     assert(slots[0] == 77 && gens[0] == 777);
     assert(seagull::timer_active_count() == 0);
 
-    // Slot reuse across 50 rounds WITHOUT timer_init (pure free_ref/alloc_ref reuse)
-    let len_before = seagull::timers.items.len;
+    // Slot reuse across 50 rounds WITHOUT timer_init (pure flat freelist reuse)
+    let len_before = seagull::timer_nodes.len;
     var cur_ms: u64 = 500;
     for round in 50 {
-        let h1 .= seagull::timer_arm(5, 1, round as u32);
-        let _h2 .= seagull::timer_arm(10, 2, round as u32);
-        let _h3 .= seagull::timer_arm(70, 3, round as u32); // L1 cascade too
+        let h1 = seagull::timer_arm(5, 1, round as u32);
+        let _h2 = seagull::timer_arm(10, 2, round as u32);
+        let _h3 = seagull::timer_arm(70, 3, round as u32); // L1 cascade too
         seagull::timer_cancel(h1);
         slots.clear();
         gens.clear();
@@ -278,7 +275,7 @@ fn test_zero_delay_and_slot_reuse() {
         assert(seagull::timer_active_count() == 0);
     }
     // Pool must reuse freed slots instead of growing by 150 entries.
-    assert(seagull::timers.items.len <= len_before + 3);
+    assert(seagull::timer_nodes.len <= len_before + 3);
 }
 
 fn main() {

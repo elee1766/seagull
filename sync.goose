@@ -1,108 +1,130 @@
 // Cooperative per-shard concurrency primitives: Gate, Semaphore, and Chan.
-// Zero locks, zero heap allocations on hot paths, 4-byte base-relative waiter lists.
+// Zero locks, flat u32-indexed waiter lists (100% thread_fn-safe).
 namespace seagull;
 import std;
-import slot_pool;
 import types;
 
-// Shared waiter node pool for Gate, Semaphore, and Chan.
+const WAITER_NONE: u32 = 0xFFFFFFFF;
+
 struct Waiter {
     task_slot: u32,
     gen:       u32,
     units:     u32,
-    next:      Waiter&<u32 in sync_waiters.items>?,
+    next:      u32,
 }
 
-var sync_waiters: slot_pool<Waiter> = slot_pool<Waiter> { .. };
+var sync_waiters:     Waiter[>..] = [];
+var sync_waiter_free: u32[>..]    = [];
+
+fn waiter_alloc(task_slot: u32, gen: u32, units: u32) -> u32 {
+    if sync_waiter_free.len > 0 {
+        let wid = sync_waiter_free.pop();
+        sync_waiters[wid] = Waiter {
+            task_slot: task_slot,
+            gen:       gen,
+            units:     units,
+            next:      WAITER_NONE,
+        };
+        return wid;
+    }
+    let wid = sync_waiters.len as u32;
+    sync_waiters.push(Waiter {
+        task_slot: task_slot,
+        gen:       gen,
+        units:     units,
+        next:      WAITER_NONE,
+    });
+    return wid;
+}
+
+fn waiter_free(wid: u32) {
+    if wid != WAITER_NONE && wid < sync_waiters.len {
+        sync_waiter_free.push(wid);
+    }
+}
 
 // ---- Gate (Seastar graceful teardown) ----
 struct Gate {
     active:  u32,
     closing: bool,
-    closer:  Waiter&<u32 in sync_waiters.items>?,
+    closer:  u32,
 }
 
-var sync_gates: slot_pool<Gate> = slot_pool<Gate> { .. };
+var sync_gates: Gate[>..] = [];
 
 fn gate_create() -> u32 {
-    let idx = sync_gates.alloc_index(Gate {
+    let idx = sync_gates.len as u32;
+    sync_gates.push(Gate {
         active:  0,
         closing: false,
-        closer:  null,
+        closer:  WAITER_NONE,
     });
-    return idx as u32;
+    return idx;
 }
 
 checkfree fn gate_enter(gid: u32) -> bool {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return false; }
-    let g .= sync_gates.items[idx];
+    if idx < 0 || idx >= sync_gates.len { return false; }
+    let g .= sync_gates[idx];
     if g.closing { return false; }
     g.active += 1;
     return true;
 }
 
-// Decrements active holders. Returns true when closing && active == 0 and a
-// registered closer waiter should be woken (populated in out_wake_slot/out_wake_gen).
-checkfree fn gate_leave(gid: u32, out_wake_slot: u32&, out_wake_gen: u32&) -> bool {
+fn gate_leave(gid: u32, out_wake_slot: u32&, out_wake_gen: u32&) -> bool {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return false; }
-    let g .= sync_gates.items[idx];
+    if idx < 0 || idx >= sync_gates.len { return false; }
+    let g .= sync_gates[idx];
     if g.active > 0 {
         g.active -= 1;
     }
     if g.closing && g.active == 0 {
-        let w .= g.closer;
-        if w != null {
-            out_wake_slot = w.task_slot;
-            out_wake_gen = w.gen;
-            g.closer .= null;
-            sync_waiters.free_ref(w);
+        let w = g.closer;
+        if w != WAITER_NONE {
+            out_wake_slot = sync_waiters[w].task_slot;
+            out_wake_gen = sync_waiters[w].gen;
+            g.closer = WAITER_NONE;
+            waiter_free(w);
             return true;
         }
     }
     return false;
 }
 
-// Marks the gate closing. Returns true if already drained (active == 0);
-// otherwise registers the closer waiter and returns false so the caller suspends.
 fn gate_begin_close(gid: u32, task_slot: u32, gen: u32) -> bool {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return true; }
-    let g .= sync_gates.items[idx];
+    if idx < 0 || idx >= sync_gates.len { return true; }
+    let g .= sync_gates[idx];
     g.closing = true;
     if g.active == 0 {
         return true;
     }
-    let old .= g.closer;
-    if old != null {
-        g.closer .= null;
-        sync_waiters.free_ref(old);
+    let old = g.closer;
+    if old != WAITER_NONE {
+        g.closer = WAITER_NONE;
+        waiter_free(old);
     }
-    let w .= sync_waiters.alloc_with() {
-        Waiter { task_slot: task_slot, gen: gen, units: 0, next: null }
-    };
-    g.closer .= w;
+    g.closer = waiter_alloc(task_slot, gen, 0);
     return false;
 }
 
 checkfree fn gate_is_closed(gid: u32) -> bool {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return true; }
-    return sync_gates.items[idx].closing;
+    if idx < 0 || idx >= sync_gates.len { return true; }
+    return sync_gates[idx].closing;
 }
 
 checkfree fn gate_active(gid: u32) -> u32 {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return 0; }
-    return sync_gates.items[idx].active;
+    if idx < 0 || idx >= sync_gates.len { return 0; }
+    return sync_gates[idx].active;
 }
 
 coro fn gate_close(gid: u32) -> bool resume Event {
     let idx = gid as i64;
-    if idx < 0 || idx >= sync_gates.items.len { return false; }
+    if idx < 0 || idx >= sync_gates.len { return false; }
     {
-        let g .= sync_gates.items[idx];
+        let g .= sync_gates[idx];
         g.closing = true;
         if g.active == 0 {
             return true;
@@ -118,29 +140,29 @@ coro fn gate_close(gid: u32) -> bool resume Event {
 struct Sem {
     units:  u32,
     closed: bool,
-    head:   Waiter&<u32 in sync_waiters.items>?,
-    tail:   Waiter&<u32 in sync_waiters.items>?,
+    head:   u32,
+    tail:   u32,
 }
 
-var sync_sems: slot_pool<Sem> = slot_pool<Sem> { .. };
+var sync_sems: Sem[>..] = [];
 
 fn sem_create(initial_units: u32) -> u32 {
-    let idx = sync_sems.alloc_index(Sem {
+    let idx = sync_sems.len as u32;
+    sync_sems.push(Sem {
         units:  initial_units,
         closed: false,
-        head:   null,
-        tail:   null,
+        head:   WAITER_NONE,
+        tail:   WAITER_NONE,
     });
-    return idx as u32;
+    return idx;
 }
 
-// Strict FIFO: only succeeds immediately when no earlier waiter is queued.
 checkfree fn sem_try_acquire(sid: u32, units: u32) -> bool {
     let idx = sid as i64;
-    if idx < 0 || idx >= sync_sems.items.len { return false; }
-    let s .= sync_sems.items[idx];
+    if idx < 0 || idx >= sync_sems.len { return false; }
+    let s .= sync_sems[idx];
     if s.closed { return false; }
-    if s.head != null { return false; }
+    if s.head != WAITER_NONE { return false; }
     if s.units < units { return false; }
     s.units -= units;
     return true;
@@ -148,42 +170,38 @@ checkfree fn sem_try_acquire(sid: u32, units: u32) -> bool {
 
 fn sem_enqueue_waiter(sid: u32, units: u32, task_slot: u32, gen: u32) {
     let idx = sid as i64;
-    if idx < 0 || idx >= sync_sems.items.len { return; }
-    let s .= sync_sems.items[idx];
-    let w .= sync_waiters.alloc_with() {
-        Waiter { task_slot: task_slot, gen: gen, units: units, next: null }
-    };
-    let prev .= s.tail;
-    if prev != null {
-        prev.next .= w;
+    if idx < 0 || idx >= sync_sems.len { return; }
+    let wid = waiter_alloc(task_slot, gen, units);
+    let s .= sync_sems[idx];
+    let prev = s.tail;
+    if prev != WAITER_NONE {
+        sync_waiters[prev].next = wid;
     } else {
-        s.head .= w;
+        s.head = wid;
     }
-    s.tail .= w;
+    s.tail = wid;
 }
 
-// Adds units and pops FIFO waiters whose unit requirements can now be satisfied.
-// Returns the number of woken waiters appended to out_slots/out_gens.
-checkfree fn sem_release(sid: u32, units: u32, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
+fn sem_release(sid: u32, units: u32, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
     let idx = sid as i64;
-    if idx < 0 || idx >= sync_sems.items.len { return 0; }
-    let s .= sync_sems.items[idx];
+    if idx < 0 || idx >= sync_sems.len { return 0; }
+    let s .= sync_sems[idx];
     s.units += units;
 
     var woken: u32 = 0;
     loop {
-        let w .= s.head;
-        if w == null { break; }
-        if s.units < w.units { break; }
-        s.units -= w.units;
-        out_slots.push(w.task_slot);
-        out_gens.push(w.gen);
-        let nxt .= w.next;
-        s.head .= nxt;
-        if nxt == null {
-            s.tail .= null;
+        let w = s.head;
+        if w == WAITER_NONE { break; }
+        if s.units < sync_waiters[w].units { break; }
+        s.units -= sync_waiters[w].units;
+        out_slots.push(sync_waiters[w].task_slot);
+        out_gens.push(sync_waiters[w].gen);
+        let nxt = sync_waiters[w].next;
+        s.head = nxt;
+        if nxt == WAITER_NONE {
+            s.tail = WAITER_NONE;
         }
-        sync_waiters.free_ref(w);
+        waiter_free(w);
         woken += 1;
     }
     return woken;
@@ -191,8 +209,8 @@ checkfree fn sem_release(sid: u32, units: u32, out_slots: u32[>..]&, out_gens: u
 
 checkfree fn sem_available(sid: u32) -> u32 {
     let idx = sid as i64;
-    if idx < 0 || idx >= sync_sems.items.len { return 0; }
-    return sync_sems.items[idx].units;
+    if idx < 0 || idx >= sync_sems.len { return 0; }
+    return sync_sems[idx].units;
 }
 
 coro fn sem_acquire(sid: u32, units: u32, timeout_ms: u32) -> bool resume Event {
@@ -216,29 +234,30 @@ struct Chan {
     tail:    u32,
     len:     u32,
     closed:  bool,
-    rx_head: Waiter&<u32 in sync_waiters.items>?,
-    rx_tail: Waiter&<u32 in sync_waiters.items>?,
+    rx_head: u32,
+    rx_tail: u32,
 }
 
-var sync_chans: slot_pool<Chan> = slot_pool<Chan> { .. };
+var sync_chans: Chan[>..] = [];
 
 fn chan_create() -> u32 {
-    let idx = sync_chans.alloc_index(Chan {
+    let idx = sync_chans.len as u32;
+    sync_chans.push(Chan {
         items:   [0; 64],
         head:    0,
         tail:    0,
         len:     0,
         closed:  false,
-        rx_head: null,
-        rx_tail: null,
+        rx_head: WAITER_NONE,
+        rx_tail: WAITER_NONE,
     });
-    return idx as u32;
+    return idx;
 }
 
-checkfree fn chan_try_send(cid: u32, val: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) -> bool {
+fn chan_try_send(cid: u32, val: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) -> bool {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return false; }
-    let c .= sync_chans.items[idx];
+    if idx < 0 || idx >= sync_chans.len { return false; }
+    let c .= sync_chans[idx];
     if c.closed || c.len >= CHAN_CAP { return false; }
 
     let pos = (c.tail & 63) as i64;
@@ -246,24 +265,24 @@ checkfree fn chan_try_send(cid: u32, val: u64, out_slots: u32[>..]&, out_gens: u
     c.tail = (c.tail + 1) & 63;
     c.len += 1;
 
-    let w .= c.rx_head;
-    if w != null {
-        out_slots.push(w.task_slot);
-        out_gens.push(w.gen);
-        let nxt .= w.next;
-        c.rx_head .= nxt;
-        if nxt == null {
-            c.rx_tail .= null;
+    let w = c.rx_head;
+    if w != WAITER_NONE {
+        out_slots.push(sync_waiters[w].task_slot);
+        out_gens.push(sync_waiters[w].gen);
+        let nxt = sync_waiters[w].next;
+        c.rx_head = nxt;
+        if nxt == WAITER_NONE {
+            c.rx_tail = WAITER_NONE;
         }
-        sync_waiters.free_ref(w);
+        waiter_free(w);
     }
     return true;
 }
 
 checkfree fn chan_try_recv(cid: u32) -> u64, bool {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return 0, false; }
-    let c .= sync_chans.items[idx];
+    if idx < 0 || idx >= sync_chans.len { return 0, false; }
+    let c .= sync_chans[idx];
     if c.len == 0 { return 0, false; }
 
     let pos = (c.head & 63) as i64;
@@ -275,48 +294,46 @@ checkfree fn chan_try_recv(cid: u32) -> u64, bool {
 
 fn chan_enqueue_rx(cid: u32, task_slot: u32, gen: u32) {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return; }
-    let c .= sync_chans.items[idx];
-    let w .= sync_waiters.alloc_with() {
-        Waiter { task_slot: task_slot, gen: gen, units: 0, next: null }
-    };
-    let prev .= c.rx_tail;
-    if prev != null {
-        prev.next .= w;
+    if idx < 0 || idx >= sync_chans.len { return; }
+    let wid = waiter_alloc(task_slot, gen, 0);
+    let c .= sync_chans[idx];
+    let prev = c.rx_tail;
+    if prev != WAITER_NONE {
+        sync_waiters[prev].next = wid;
     } else {
-        c.rx_head .= w;
+        c.rx_head = wid;
     }
-    c.rx_tail .= w;
+    c.rx_tail = wid;
 }
 
-checkfree fn chan_close(cid: u32, out_slots: u32[>..]&, out_gens: u32[>..]&) {
+fn chan_close(cid: u32, out_slots: u32[>..]&, out_gens: u32[>..]&) {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return; }
-    let c .= sync_chans.items[idx];
+    if idx < 0 || idx >= sync_chans.len { return; }
+    let c .= sync_chans[idx];
     c.closed = true;
 
     loop {
-        let w .= c.rx_head;
-        if w == null { break; }
-        out_slots.push(w.task_slot);
-        out_gens.push(w.gen);
-        let nxt .= w.next;
-        c.rx_head .= nxt;
-        if nxt == null {
-            c.rx_tail .= null;
+        let w = c.rx_head;
+        if w == WAITER_NONE { break; }
+        out_slots.push(sync_waiters[w].task_slot);
+        out_gens.push(sync_waiters[w].gen);
+        let nxt = sync_waiters[w].next;
+        c.rx_head = nxt;
+        if nxt == WAITER_NONE {
+            c.rx_tail = WAITER_NONE;
         }
-        sync_waiters.free_ref(w);
+        waiter_free(w);
     }
 }
 
 checkfree fn chan_is_closed(cid: u32) -> bool {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return true; }
-    return sync_chans.items[idx].closed;
+    if idx < 0 || idx >= sync_chans.len { return true; }
+    return sync_chans[idx].closed;
 }
 
 checkfree fn chan_len(cid: u32) -> u32 {
     let idx = cid as i64;
-    if idx < 0 || idx >= sync_chans.items.len { return 0; }
-    return sync_chans.items[idx].len;
+    if idx < 0 || idx >= sync_chans.len { return 0; }
+    return sync_chans[idx].len;
 }

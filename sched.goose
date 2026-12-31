@@ -1,8 +1,7 @@
 // CFS fair-share scheduling groups, Glommio Latency budgets, cooperative preemption,
-// and Seastar-style memory_reclaimer slab watermark helpers.
+// and Seastar-style memory_reclaimer slab watermark helpers (100% flat thread_fn-safe).
 namespace seagull;
 import std;
-import slot_pool;
 import types;
 import uring;
 
@@ -12,12 +11,15 @@ const PRESSURE_NORMAL:   u8 = 0;
 const PRESSURE_HIGH:     u8 = 1;
 const PRESSURE_CRITICAL: u8 = 2;
 
+const READY_NONE: u32 = 0xFFFFFFFF;
+
 struct ReadyNode {
     task_slot: u32,
-    next:      ReadyNode&<u32 in ready_nodes.items>?,
+    next:      u32,
 }
 
-var ready_nodes: slot_pool<ReadyNode> = slot_pool<ReadyNode> { .. };
+var ready_nodes: ReadyNode[>..] = [];
+var ready_free:  u32[>..]       = [];
 
 struct SchedGroup {
     active:    bool,
@@ -26,8 +28,8 @@ struct SchedGroup {
     vruntime:  u64,
     run_ns:    u64,
     ready_len: u32,
-    head:      ReadyNode&<u32 in ready_nodes.items>?,
-    tail:      ReadyNode&<u32 in ready_nodes.items>?,
+    head:      u32,
+    tail:      u32,
 }
 
 var sched_groups: SchedGroup[16] = [
@@ -38,8 +40,8 @@ var sched_groups: SchedGroup[16] = [
         vruntime:  0,
         run_ns:    0,
         ready_len: 0,
-        head:      null,
-        tail:      null,
+        head:      READY_NONE,
+        tail:      READY_NONE,
     }; 16
 ];
 
@@ -54,7 +56,8 @@ fn sched_init(default_quota_us: u32) {
     sched_min_vruntime = 0;
     sched_total_ready = 0;
     sched_turn_deadline_ns = 0;
-    ready_nodes.recycle_all();
+    ready_nodes.clear();
+    ready_free.clear();
 
     for i in 0..MAX_SCHED_GROUPS {
         sched_groups[i] = SchedGroup {
@@ -64,8 +67,8 @@ fn sched_init(default_quota_us: u32) {
             vruntime:  0,
             run_ns:    0,
             ready_len: 0,
-            head:      null,
-            tail:      null,
+            head:      READY_NONE,
+            tail:      READY_NONE,
         };
     }
 
@@ -86,8 +89,8 @@ fn sched_create_group(shares: u32, latency: Latency) -> u8 {
                 vruntime:  sched_min_vruntime,
                 run_ns:    0,
                 ready_len: 0,
-                head:      null,
-                tail:      null,
+                head:      READY_NONE,
+                tail:      READY_NONE,
             };
             return i as u8;
         }
@@ -143,21 +146,29 @@ fn sched_enqueue(gid: u8, task_slot: u32) {
         }
     }
 
-    let node .= ready_nodes.alloc_with() { ReadyNode { task_slot: task_slot, next: null } };
-    let prev .= g.tail;
-    if prev != null {
-        prev.next .= node;
+    var nid: u32 = 0;
+    if ready_free.len > 0 {
+        nid = ready_free.pop();
+        ready_nodes[nid] = ReadyNode { task_slot: task_slot, next: READY_NONE };
     } else {
-        g.head .= node;
+        nid = ready_nodes.len as u32;
+        ready_nodes.push(ReadyNode { task_slot: task_slot, next: READY_NONE });
     }
-    g.tail .= node;
+
+    let prev = g.tail;
+    if prev != READY_NONE {
+        ready_nodes[prev].next = nid;
+    } else {
+        g.head = nid;
+    }
+    g.tail = nid;
     g.ready_len += 1;
     sched_total_ready += 1;
 }
 
 // Selects the runnable group with lowest vruntime, pops its FIFO head task slot,
 // and returns (task_slot, gid, ok).
-checkfree fn sched_pick() -> u32, u8, bool {
+fn sched_pick() -> u32, u8, bool {
     if sched_total_ready == 0 {
         return 0, 255, false;
     }
@@ -186,20 +197,20 @@ checkfree fn sched_pick() -> u32, u8, bool {
     }
 
     let bg .= sched_groups[best_idx];
-    let head .= bg.head;
-    if head == null {
+    let head = bg.head;
+    if head == READY_NONE {
         return 0, 255, false;
     }
 
-    let slot = head.task_slot;
-    let nxt .= head.next;
-    bg.head .= nxt;
-    if nxt == null {
-        bg.tail .= null;
+    let slot = ready_nodes[head].task_slot;
+    let nxt = ready_nodes[head].next;
+    bg.head = nxt;
+    if nxt == READY_NONE {
+        bg.tail = READY_NONE;
     }
     bg.ready_len -= 1;
     sched_total_ready -= 1;
-    ready_nodes.free_ref(head);
+    ready_free.push(head);
     return slot, best_idx as u8, true;
 }
 

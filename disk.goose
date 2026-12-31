@@ -149,59 +149,83 @@ coro fn dma_fsync(fd: i32, fixed: bool, datasync: bool = true,
     };
 }
 
-// ---- Non-yielding DMA buffer helpers (kept off coroutine frames) ----
+// ---- Non-yielding zero-copy DMA arena helpers (kept off coroutine frames) ----
+
+fn dma_copy_in(dma_id: u16, offset: u32, src: const u8[:]) -> bool {
+    let buf = seagull::dma_slice(dma_id);
+    let start = offset as i64;
+    let end = start + src.len;
+    if start < 0 || end > buf.len {
+        return false;
+    }
+    buf[start..end].copy_from(src);
+    return true;
+}
+
+fn dma_copy_out(dma_id: u16, offset: u32, dst: u8[:]) -> bool {
+    let buf = seagull::dma_slice(dma_id);
+    let start = offset as i64;
+    let end = start + dst.len;
+    if start < 0 || end > buf.len {
+        return false;
+    }
+    dst.copy_from(buf[start..end]);
+    return true;
+}
 
 fn dma_zero_range(ring: u64, dma_id: u16, start: u32, end: u32) -> bool {
-    var zeros: u8[4096] = [0; 4096];
-    var pos = start;
-    while pos < end {
-        let rem = end - pos;
-        let chunk: u32 = if rem < 4096 { rem } else { 4096 };
-        let rc = seagull::dma_write(ring, dma_id, pos, zeros[..chunk]);
-        if rc < 0 || rc as u32 != chunk {
-            return false;
-        }
-        pos += chunk;
+    let _ = ring;
+    let buf = seagull::dma_slice(dma_id);
+    let s = start as i64;
+    let e = end as i64;
+    if s < 0 || e < s || e > buf.len {
+        return false;
+    }
+    var pos = s;
+    while pos < e {
+        buf[pos] = 0;
+        pos += 1;
     }
     return true;
 }
 
 fn dma_append_slice(ring: u64, dma_id: u16, dma_off: u32, len: u32, out: u8[>..]&) -> bool {
-    var tmp: u8[4096] = [0; 4096];
-    var done: u32 = 0;
-    while done < len {
-        let rem = len - done;
-        let chunk: u32 = if rem < 4096 { rem } else { 4096 };
-        let rc = seagull::dma_read(ring, dma_id, dma_off + done, tmp[..chunk]);
-        if rc < 0 || rc as u32 != chunk {
-            return false;
-        }
-        out.append(tmp[..chunk]);
-        done += chunk;
+    let _ = ring;
+    let buf = seagull::dma_slice(dma_id);
+    let s = dma_off as i64;
+    let e = s + len;
+    if s < 0 || e > buf.len {
+        return false;
     }
+    out.append(buf[s..e]);
     return true;
 }
 
 fn dma_write_u64_le(ring: u64, dma_id: u16, offset: u32, val: u64) -> bool {
-    var hdr: u8[8] = [0; 8];
+    let _ = ring;
+    let buf = seagull::dma_slice(dma_id);
+    let s = offset as i64;
+    if s < 0 || s + 8 > buf.len {
+        return false;
+    }
     var v = val;
     for i in 8 {
-        hdr[i] = (v & 0xFF) as u8;
+        buf[s + i] = (v & 0xFF) as u8;
         v = v >> 8;
     }
-    let rc = seagull::dma_write(ring, dma_id, offset, hdr[..]);
-    return rc == 8;
+    return true;
 }
 
 fn dma_read_u64_le(ring: u64, dma_id: u16, offset: u32) -> u64, bool {
-    var hdr: u8[8] = [0; 8];
-    let rc = seagull::dma_read(ring, dma_id, offset, hdr[..]);
-    if rc != 8 {
+    let _ = ring;
+    let buf = seagull::dma_slice(dma_id);
+    let s = offset as i64;
+    if s < 0 || s + 8 > buf.len {
         return 0, false;
     }
     var val: u64 = 0;
     for i in 8 {
-        val |= (hdr[i] as u64) << ((i * 8) as u64);
+        val |= (buf[s + i] as u64) << ((i * 8) as u64);
     }
     return val, true;
 }
@@ -239,8 +263,7 @@ coro fn dma_writer_write(w: DmaWriter&, dma_id: u16, data: const u8[:]) -> bool 
         let rem = data.len - src_off;
         let chunk = if rem < avail { rem } else { avail };
 
-        let rc = seagull::dma_write(ring, dma_id, w.buf_pos, data[src_off..src_off + chunk]);
-        if rc < 0 || rc != chunk {
+        if !dma_copy_in(dma_id, w.buf_pos, data[src_off..src_off + chunk]) {
             return false;
         }
         w.buf_pos += chunk as u32;
@@ -338,8 +361,7 @@ coro fn dma_reader_read(r: DmaReader&, dma_id: u16, dst: u8[:]) -> u32, bool res
             let want = dst.len - total;
             let take_n = if want < avail { want } else { avail };
 
-            let rc = seagull::dma_read(ring, dma_id, r.buf_pos, dst[total..total + take_n]);
-            if rc < 0 || rc != take_n {
+            if !dma_copy_out(dma_id, r.buf_pos, dst[total..total + take_n]) {
                 return total as u32, false;
             }
             r.buf_pos += take_n as u32;
@@ -405,8 +427,7 @@ coro fn dma_write_bytes(fd: i32, fixed: bool, offset: u64, payload: const u8[:])
         let rem = payload.len - src_off;
         let chunk = if rem < avail { rem } else { avail };
 
-        let rc = seagull::dma_write(ring, dma_id, buf_pos, payload[src_off..src_off + chunk]);
-        if rc < 0 || rc != chunk {
+        if !dma_copy_in(dma_id, buf_pos, payload[src_off..src_off + chunk]) {
             seagull::dma_free(ring, dma_id);
             return false;
         }

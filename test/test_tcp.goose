@@ -60,7 +60,7 @@ fn test_varint_sans_io() {
 
 // ---- Server coroutine handling all 4 test stages ----
 coro fn server_handler(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     stage: i32,
 ) -> bool resume seagull::Event {
     if stage == 1 {
@@ -141,7 +141,7 @@ coro fn server_handler(
         let llen, lok = result(u2);
         assert(lok);
         assert(g_srv_buf[..llen] == "SECOND_LINE\n");
-        assert(c.residual.len == 0);
+        assert(seagull::conn_residual_len(c) == 0);
 
         // Acknowledge first phase so client sends the split-delimiter sequence.
         let ack_ok = seagull_tcp::send_bytes(c, "ACK1", 0, TEST_TIMEOUT_MS);
@@ -164,7 +164,7 @@ coro fn server_handler(
         let tok = seagull_tcp::recv_exact(c, g_srv_buf[..14], TEST_TIMEOUT_MS);
         assert(tok);
         assert(g_srv_buf[..14] == "TRAILING_EXACT");
-        assert(c.residual.len == 1);
+        assert(seagull::conn_residual_len(c) == 1);
 
         var svf = seagull_tcp::recv_varint { c, TEST_TIMEOUT_MS };
         var svev = seagull::Event.Started;
@@ -175,7 +175,7 @@ coro fn server_handler(
         }
         let sval, svok = result(svf);
         assert(svok && sval == 300);
-        assert(c.residual.len == 0);
+        assert(seagull::conn_residual_len(c) == 0);
 
         let ok2 = seagull_tcp::send_bytes(c, "OK", 0, TEST_TIMEOUT_MS);
         assert(ok2);
@@ -249,10 +249,11 @@ coro fn client_handler(
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    // Attach linear Conn to our reactor task slot so teardown closes fd cleanly.
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    // Attach Conn to our reactor task slot so teardown closes fd cleanly.
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     if stage == 1 {
         // 1a. Small echo via send_bytes + recv_chunk.
@@ -396,9 +397,10 @@ fn on_accept(fd: i32, more: bool) {
     let _ = seagull::tcp_configure_accepted(fd);
     let slot = seagull::task_alloc(0);
     ensure_slot_entry(slot);
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-    let f = srv_frames.take(server_handler { c_lin, g_test_stage });
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+    assert(cid != seagull::CONN_NONE);
+    let f = srv_frames.take(server_handler { seagull::conns[cid], g_test_stage });
+    seagull::task_attach_conn(slot, cid);
     let prev = replace(slot_table[slot].srv, f);
     if prev { srv_frames.release(prev); }
     slot_table[slot].kind = KIND_SERVER;

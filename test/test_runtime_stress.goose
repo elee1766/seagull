@@ -54,11 +54,8 @@ fn assert_zero_leaks(ring: u64) {
     assert(seagull::tx_large_in_use(ring) == 0);
     assert(seagull::dma_in_use(ring) == 0);
     assert(seagull::shard_metrics.conns_active == 0);
-    assert(seagull::conns.items.len - seagull::conns.free_slots.len == 0);
-    assert(seagull::rx_handles.items.len - seagull::rx_handles.free_slots.len == 0);
-    assert(seagull::tx_handles.items.len - seagull::tx_handles.free_slots.len == 0);
-    assert(seagull::dma_handles.items.len - seagull::dma_handles.free_slots.len == 0);
-    assert(seagull::rx_queue.items.len - seagull::rx_queue.free_slots.len == 0);
+    assert(seagull::conn_active_count() == 0);
+    assert(seagull::rx_queue_active_count() == 0);
     assert(seagull::timer_active_count() == 0);
     for &tm in seagull::task_meta {
         assert(!tm.live);
@@ -124,7 +121,7 @@ inline fn s1_pattern_byte(idx: i32, pos: i64) -> u8 {
 }
 
 coro fn s1_server(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     srv_lane: i32,
 ) -> bool resume seagull::Event {
     let base: i64 = srv_lane * S1_RX_CHUNK;
@@ -174,9 +171,10 @@ coro fn s1_client(
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     let plen = s1_payload_len(conn_idx);
     let base: i64 = cli_lane * S1_MAX_PAYLOAD;
@@ -253,9 +251,10 @@ fn s1_on_accept(fd: i32, more: bool) {
         g_s1_srv_accepted += 1;
         let slot = seagull::task_alloc(0);
         s1_ensure_slot(slot);
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-        let f = s1_srv_frames.take(s1_server { c_lin, lane });
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+        assert(cid != seagull::CONN_NONE);
+        let f = s1_srv_frames.take(s1_server { seagull::conns[cid], lane });
+        seagull::task_attach_conn(slot, cid);
         let prev = replace(s1_slots[slot].srv, f);
         if prev { s1_srv_frames.release(prev); }
         s1_slots[slot].kind = S1_KIND_SRV;
@@ -600,7 +599,7 @@ fn run_scenario_2() {
     seagull::close_sync(srv_fd);
     seagull::close_sync(cli_fd);
 
-    let rx_q_peak = seagull::rx_queue.items.len;
+    let rx_q_peak = seagull::rx_queue.len;
     assert(g_s2_srv_got == S2_TOTAL_PKTS);
     assert(g_s2_cli_replies == S2_TOTAL_PKTS / S2_REPLY_EVERY);
     assert(rx_q_peak > 0);
@@ -1042,7 +1041,7 @@ var g_s4_disk_tx:      u8[4096]  = [0; 4096];
 var g_s4_disk_rx:      u8[4096]  = [0; 4096];
 
 coro fn s4_tcp_server(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     lane: i32,
 ) -> bool resume seagull::Event {
     let base: i64 = lane * 4096;
@@ -1079,9 +1078,10 @@ coro fn s4_tcp_client(slot: u32, port: u16, lane: i32) -> bool resume seagull::E
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     let base: i64 = lane * S4_TCP_PAYLOAD;
     for round in 2 {
@@ -1304,9 +1304,10 @@ fn s4_on_accept(fd: i32, more: bool) {
         g_s4_tcp_accepted += 1;
         let slot = seagull::task_alloc(g_s4_lat_gid);
         s4_ensure_slot(slot);
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
-        let f = s4_tcp_srv_frames.take(s4_tcp_server { c_lin, lane });
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(0));
+        assert(cid != seagull::CONN_NONE);
+        let f = s4_tcp_srv_frames.take(s4_tcp_server { seagull::conns[cid], lane });
+        seagull::task_attach_conn(slot, cid);
         let prev = replace(s4_slots[slot].tcp_srv, f);
         if prev { s4_tcp_srv_frames.release(prev); }
         s4_slots[slot].kind = S4_KIND_TCP_SRV;

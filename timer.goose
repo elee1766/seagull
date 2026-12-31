@@ -1,8 +1,7 @@
-// 4-level x 64-slot (1 ms tick) hierarchical timer wheel using 4-byte
-// base-relative pool references (TimerEntry&<u32 in timers.items>?).
+// 4-level x 64-slot (1 ms tick) hierarchical timer wheel using flat u32-indexed
+// intrusive lists (100% thread_fn-safe per-shard state, zero root globals).
 namespace seagull;
 import std;
-import slot_pool;
 import types;
 
 const TIMER_WHEEL_BITS:   u64 = 6;
@@ -16,20 +15,23 @@ const TIMER_L1_SPAN: u64 = 4096;        // 4.096 s
 const TIMER_L2_SPAN: u64 = 262144;      // 262.144 s (~4.37 min)
 const NS_PER_MS:     u64 = 1_000_000;
 
+const TIMER_NONE: u32 = 0xFFFFFFFF;
+
 struct TimerEntry {
     deadline_ms: u64,
     task_slot:   u32,
     gen:         u32,
     bucket:      u16,       // 0..255 (level * 64 + idx)
     active:      bool,
-    prev:        TimerEntry&<u32 in timers.items>?,
-    next:        TimerEntry&<u32 in timers.items>?,
+    prev:        u32,
+    next:        u32,
 }
 
-var timers:        slot_pool<TimerEntry> = slot_pool<TimerEntry> { .. };
-var timer_buckets: (TimerEntry&<u32 in timers.items>?)[256] = [null; 256];
-var timer_now_ms:  u64 = 0;
-var timer_active:  u32 = 0;
+var timer_nodes:   TimerEntry[>..] = [];
+var timer_free:    u32[>..]        = [];
+var timer_buckets: u32[256]        = [TIMER_NONE; 256];
+var timer_now_ms:  u64             = 0;
+var timer_active:  u32             = 0;
 
 checkfree inline fn timer_compute_bucket(deadline_ms: u64, now_ms: u64) -> u8 {
     if deadline_ms <= now_ms {
@@ -47,120 +49,134 @@ checkfree inline fn timer_compute_bucket(deadline_ms: u64, now_ms: u64) -> u8 {
     }
 }
 
-checkfree fn timer_link_bucket(t: TimerEntry&, b: u8) {
-    t.bucket = b;
-    t.prev .= null;
+fn timer_link_bucket(tid: u32, b: u8) {
     let head = timer_buckets[b];
-    t.next .= head;
-    if head {
-        head.prev .= t;
+    timer_nodes[tid].bucket = b;
+    timer_nodes[tid].prev = TIMER_NONE;
+    timer_nodes[tid].next = head;
+    if head != TIMER_NONE {
+        timer_nodes[head].prev = tid;
     }
-    timer_buckets[b] .= t;
+    timer_buckets[b] = tid;
 }
 
-checkfree fn timer_unlink_bucket(t: TimerEntry&) {
-    let p = t.prev;
-    let n = t.next;
-    if p {
-        p.next .= n;
+fn timer_unlink_bucket(tid: u32) {
+    let p = timer_nodes[tid].prev;
+    let n = timer_nodes[tid].next;
+    if p != TIMER_NONE {
+        timer_nodes[p].next = n;
     } else {
-        let b = (t.bucket & 0xFF) as u8;
-        timer_buckets[b] .= n;
+        let b = (timer_nodes[tid].bucket & 0xFF) as u8;
+        timer_buckets[b] = n;
     }
-    if n {
-        n.prev .= p;
+    if n != TIMER_NONE {
+        timer_nodes[n].prev = p;
     }
-    t.prev .= null;
-    t.next .= null;
+    timer_nodes[tid].prev = TIMER_NONE;
+    timer_nodes[tid].next = TIMER_NONE;
 }
 
-checkfree fn timer_cascade_bucket(b: u8) {
-    var cur: TimerEntry&? = timer_buckets[b];
-    timer_buckets[b] .= null;
-    while cur {
-        let next: TimerEntry&? = cur.next;
-        let dst = timer_compute_bucket(cur.deadline_ms, timer_now_ms);
+fn timer_cascade_bucket(b: u8) {
+    var cur = timer_buckets[b];
+    timer_buckets[b] = TIMER_NONE;
+    while cur != TIMER_NONE {
+        let next = timer_nodes[cur].next;
+        let dst = timer_compute_bucket(timer_nodes[cur].deadline_ms, timer_now_ms);
         timer_link_bucket(cur, dst);
-        cur .= next;
+        cur = next;
     }
 }
 
-checkfree fn timer_bucket_min_deadline(b: u8, best_ms: u64) -> u64 {
+fn timer_bucket_min_deadline(b: u8, best_ms: u64) -> u64 {
     var best = best_ms;
-    var cur: TimerEntry&? = timer_buckets[b];
-    while cur {
-        if cur.deadline_ms < best {
-            best = cur.deadline_ms;
+    var cur = timer_buckets[b];
+    while cur != TIMER_NONE {
+        if timer_nodes[cur].deadline_ms < best {
+            best = timer_nodes[cur].deadline_ms;
         }
-        cur .= cur.next;
+        cur = timer_nodes[cur].next;
     }
     return best;
 }
 
-checkfree fn timer_drain_bucket(b: u8, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
-    var cur: TimerEntry&? = timer_buckets[b];
-    if !cur {
+fn timer_drain_bucket(b: u8, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
+    var cur = timer_buckets[b];
+    if cur == TIMER_NONE {
         return 0;
     }
-    timer_buckets[b] .= null;
+    timer_buckets[b] = TIMER_NONE;
     var fired: u32 = 0;
-    while cur {
-        let next: TimerEntry&? = cur.next;
-        cur.prev .= null;
-        cur.next .= null;
-        cur.active = false;
-        out_slots.push(cur.task_slot);
-        out_gens.push(cur.gen);
+    while cur != TIMER_NONE {
+        let next = timer_nodes[cur].next;
+        timer_nodes[cur].prev = TIMER_NONE;
+        timer_nodes[cur].next = TIMER_NONE;
+        timer_nodes[cur].active = false;
+        out_slots.push(timer_nodes[cur].task_slot);
+        out_gens.push(timer_nodes[cur].gen);
         timer_active -= 1;
-        timers.free_ref(cur);
+        timer_free.push(cur);
         fired += 1;
-        cur .= next;
+        cur = next;
     }
     return fired;
 }
 
-checkfree fn timer_init(now_ns: u64) {
+fn timer_init(now_ns: u64) {
     for i in 256 {
-        timer_buckets[i] .= null;
+        timer_buckets[i] = TIMER_NONE;
     }
-    for &e in timers.items {
-        e.active = false;
-        e.prev .= null;
-        e.next .= null;
-    }
-    timers.recycle_all();
+    timer_nodes.clear();
+    timer_free.clear();
     timer_now_ms = now_ns / NS_PER_MS;
     timer_active = 0;
 }
 
-fn timer_arm(delay_ms: u32, task_slot: u32, gen: u32) -> TimerEntry& {
+fn timer_arm(delay_ms: u32, task_slot: u32, gen: u32) -> u32 {
     let deadline = timer_now_ms + delay_ms;
     let b = timer_compute_bucket(deadline, timer_now_ms);
-    let t .= timers.alloc_ref(TimerEntry {
-        deadline_ms: deadline,
-        task_slot:   task_slot,
-        gen:         gen,
-        bucket:      b,
-        active:      true,
-        prev:        null,
-        next:        null,
-    });
-    timer_link_bucket(t, b);
+    var tid: u32 = 0;
+    if timer_free.len > 0 {
+        tid = timer_free.pop();
+        timer_nodes[tid] = TimerEntry {
+            deadline_ms: deadline,
+            task_slot:   task_slot,
+            gen:         gen,
+            bucket:      b,
+            active:      true,
+            prev:        TIMER_NONE,
+            next:        TIMER_NONE,
+        };
+    } else {
+        tid = timer_nodes.len as u32;
+        timer_nodes.push(TimerEntry {
+            deadline_ms: deadline,
+            task_slot:   task_slot,
+            gen:         gen,
+            bucket:      b,
+            active:      true,
+            prev:        TIMER_NONE,
+            next:        TIMER_NONE,
+        });
+    }
+    timer_link_bucket(tid, b);
     timer_active += 1;
-    return t;
+    return tid;
 }
 
-checkfree fn timer_cancel(t: TimerEntry&) {
-    if !t.active {
+fn timer_cancel(tid: u32) {
+    if tid == TIMER_NONE || tid >= timer_nodes.len {
         return;
     }
-    timer_unlink_bucket(t);
-    t.active = false;
+    if !timer_nodes[tid].active {
+        return;
+    }
+    timer_unlink_bucket(tid);
+    timer_nodes[tid].active = false;
     timer_active -= 1;
-    timers.free_ref(t);
+    timer_free.push(tid);
 }
 
-checkfree fn timer_tick(now_ns: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
+fn timer_tick(now_ns: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) -> u32 {
     let target_ms = now_ns / NS_PER_MS;
     if target_ms < timer_now_ms {
         return 0;
@@ -170,7 +186,6 @@ checkfree fn timer_tick(now_ns: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) 
         return 0;
     }
     var fired: u32 = 0;
-    // Drain any 0-delay timers already due at current timer_now_ms.
     let cur_b = (timer_now_ms & TIMER_WHEEL_MASK) as u8;
     fired += timer_drain_bucket(cur_b, out_slots, out_gens);
 
@@ -198,23 +213,21 @@ checkfree fn timer_tick(now_ns: u64, out_slots: u32[>..]&, out_gens: u32[>..]&) 
     return fired;
 }
 
-checkfree fn timer_next_deadline_ns(now_ns: u64) -> u64 {
+fn timer_next_deadline_ns(now_ns: u64) -> u64 {
     if timer_active == 0 {
         return 0;
     }
     let max_u64: u64 = 0xFFFFFFFFFFFFFFFF;
     var best_ms: u64 = max_u64;
 
-    // Level 0: scan 0..63 ticks ahead from timer_now_ms (1 ms per slot).
     for off in 64 {
         let b = ((timer_now_ms + (off as u64)) & TIMER_WHEEL_MASK) as u8;
-        if timer_buckets[b] != null {
+        if timer_buckets[b] != TIMER_NONE {
             best_ms = timer_bucket_min_deadline(b, best_ms);
             break;
         }
     }
 
-    // Level 1: only relevant if best_ms > next L1 cascade boundary.
     let q1_base = (timer_now_ms >> 6) + 1;
     if best_ms > (q1_base << 6) {
         for off in 64 {
@@ -223,14 +236,13 @@ checkfree fn timer_next_deadline_ns(now_ns: u64) -> u64 {
                 break;
             }
             let b = (64 + ((q1_base + (off as u64)) & TIMER_WHEEL_MASK)) as u8;
-            if timer_buckets[b] != null {
+            if timer_buckets[b] != TIMER_NONE {
                 best_ms = timer_bucket_min_deadline(b, best_ms);
                 break;
             }
         }
     }
 
-    // Level 2: only relevant if best_ms > next L2 cascade boundary.
     let q2_base = (timer_now_ms >> 12) + 1;
     if best_ms > (q2_base << 12) {
         for off in 64 {
@@ -239,15 +251,13 @@ checkfree fn timer_next_deadline_ns(now_ns: u64) -> u64 {
                 break;
             }
             let b = (128 + ((q2_base + (off as u64)) & TIMER_WHEEL_MASK)) as u8;
-            if timer_buckets[b] != null {
+            if timer_buckets[b] != TIMER_NONE {
                 best_ms = timer_bucket_min_deadline(b, best_ms);
                 break;
             }
         }
     }
 
-    // Level 3: only relevant if best_ms > next L3 cascade boundary.
-    // Timers with delta >= 2^24 ms wrap in L3, so scan until slot_start >= best_ms.
     let q3_base = (timer_now_ms >> 18) + 1;
     if best_ms > (q3_base << 18) {
         for off in 64 {
@@ -256,7 +266,7 @@ checkfree fn timer_next_deadline_ns(now_ns: u64) -> u64 {
                 break;
             }
             let b = (192 + ((q3_base + (off as u64)) & TIMER_WHEEL_MASK)) as u8;
-            if timer_buckets[b] != null {
+            if timer_buckets[b] != TIMER_NONE {
                 best_ms = timer_bucket_min_deadline(b, best_ms);
             }
         }

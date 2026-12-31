@@ -18,6 +18,20 @@
  */
 
 /* ---- Ring lifecycle ---- */
+/* Return byte offset (0..4095) inside `buf` whose pointer is 4 KiB-aligned for O_DIRECT DMA. */
+uint32_t sg_align_offset_4k(sg_sl_u8 buf);
+
+/* Create a shard ring backed by Goose-owned arenas (zero-copy rx_slice/tx_slice/dma_slice).
+ * Any backing slice with data==NULL or len==0 falls back to C mmap for that tier. */
+uint64_t sg_ring_create_external(uint32_t sq_entries,
+                                 sg_sl_u8 rx_backing, uint32_t rx_count, uint32_t rx_size,
+                                 sg_sl_u8 tx_small_backing, uint32_t tx_small_count, uint32_t tx_small_size,
+                                 sg_sl_u8 tx_large_backing, uint32_t tx_large_count, uint32_t tx_large_size,
+                                 sg_sl_u8 dma_backing, uint32_t dma_count, uint32_t dma_size,
+                                 uint32_t fixed_files_cap,
+                                 bool enable_latency_ring,
+                                 bool enable_poll_ring);
+
 uint64_t sg_ring_create(uint32_t sq_entries,
                         uint32_t rx_count, uint32_t rx_size,
                         uint32_t tx_small_count, uint32_t tx_small_size,
