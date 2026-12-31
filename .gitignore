@@ -6,6 +6,7 @@
 !/examples/*.goose
 !/examples/*.build
 /test/c_*_test
+/test/c_*_test_asan
 /test/test_*
 !/test/*.c
 !/test/*.goose
