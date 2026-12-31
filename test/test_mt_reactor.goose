@@ -311,6 +311,9 @@ fn mt_on_smp() {
                     g_smp_pings_rx += 1;
                 } else if p.tag == SMP_TAG_DONE {
                     g_done_signals += 1;
+                    if g_done_signals >= NUM_SHARDS && seagull::conn_active_count() == 0 {
+                        seagull::reactor_request_stop();
+                    }
                 }
             },
             _ => {},

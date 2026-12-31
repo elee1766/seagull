@@ -69,6 +69,7 @@ struct TaskMeta {
     op_ud:      u64,
     rx_armed:   bool,
     rx_kind:    u8,
+    rx_seen:    u8,
     rx_fd:      i32,
     rx_fixed:   bool,
     rx_ring:    u32,
@@ -396,6 +397,7 @@ fn task_cancel_rx(tm: TaskMeta&) {
     }
     tm.rx_armed = false;
     tm.rx_kind = 0;
+    tm.rx_seen = 0;
     tm.rx_fd = -1;
     tm.rx_fixed = false;
     tm.rx_ring = RING_MAIN;
@@ -580,6 +582,7 @@ fn task_alloc(group: u8) -> u32 {
         tm.op_ud = 0;
         tm.rx_armed = false;
         tm.rx_kind = 0;
+        tm.rx_seen = 0;
         tm.rx_fd = -1;
         tm.rx_fixed = false;
         tm.rx_ring = RING_MAIN;
@@ -603,6 +606,7 @@ fn task_alloc(group: u8) -> u32 {
             op_ud: 0,
             rx_armed: false,
             rx_kind: 0,
+            rx_seen: 0,
             rx_fd: -1,
             rx_fixed: false,
             rx_ring: RING_MAIN,
@@ -726,7 +730,11 @@ fn on_wait(w: Wait.Recv, slot: u32) {
     if !tm.rx_armed {
         let tr = target_ring_for_group(tm.group);
         let ud = pack_ud(tm.gen, OP_RECV, slot);
-        let rc = submit_recv(reactor.ring, tr, w.fd, w.fixed, true, ud);
+        // Adaptive multishot: 1st recv on a TCP connection is oneshot so short-lived
+        // Connection: close sockets incur zero OP_ASYNC_CANCEL overhead on teardown;
+        // 2nd+ recv promotes to persistent IORING_RECV_MULTISHOT for keep-alive/streaming.
+        let use_mshot = tm.rx_seen > 0;
+        let rc = submit_recv(reactor.ring, tr, w.fd, w.fixed, use_mshot, ud);
         if rc < 0 {
             tm.waiting_rx = false;
             task_wake(slot, Event.Err { code: -rc });
@@ -1034,6 +1042,9 @@ fn reactor_process_cqes<OnAccept>(n: i32, ud_buf: u64[:], res_buf: i32[:], fl_bu
                 tm.rx_ud = 0;
             }
             if res > 0 && (fl & CQE_F_BUFFER) != 0 {
+                if tm.rx_seen < 255 {
+                    tm.rx_seen += 1;
+                }
                 if tm.waiting_rx && !tm.has_ev {
                     tm.waiting_rx = false;
                     task_wake(slot, Event.Received { rx_id: bid, len: res as u32 });

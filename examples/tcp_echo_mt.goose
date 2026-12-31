@@ -34,7 +34,6 @@ inline fn copy_rx_to_tx_zc(rx_id: u16, tx_id: u16, n: u32) -> bool {
 
 fn mt_on_accept(fd: i32, more: bool) {
     if fd >= 0 {
-        let _ = seagull::tcp_configure_accepted(fd);
         let slot = seagull::task_alloc(g_echo_group);
         if slot >= MAX_SLOTS {
             seagull::task_release(slot);
