@@ -178,6 +178,7 @@ typedef struct sg_shard_ring {
        latency_ring [main_rx_count..rx_total). */
     uint8_t  *rx_arena;
     size_t    rx_arena_len;
+    bool      rx_external;
     uint32_t  rx_size;
     uint32_t  main_rx_count;
     uint32_t  lat_rx_count;
@@ -191,6 +192,7 @@ typedef struct sg_shard_ring {
     /* Two-tier TX slabs + paired C descriptors */
     uint8_t      *tx_small_arena;
     size_t        tx_small_arena_len;
+    bool          tx_small_external;
     uint32_t      tx_small_count;
     uint32_t      tx_small_size;
     sg_tx_desc_t *tx_small_descs;
@@ -201,6 +203,7 @@ typedef struct sg_shard_ring {
 
     uint8_t      *tx_large_arena;
     size_t        tx_large_arena_len;
+    bool          tx_large_external;
     uint32_t      tx_large_count;
     uint32_t      tx_large_size;
     sg_tx_desc_t *tx_large_descs;
@@ -212,6 +215,7 @@ typedef struct sg_shard_ring {
     /* 4 KiB-aligned DMA disk slab */
     uint8_t  *dma_arena;
     size_t    dma_arena_len;
+    bool      dma_external;
     uint32_t  dma_count;
     uint32_t  dma_size;
     uint16_t *dma_free;

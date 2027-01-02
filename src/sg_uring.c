@@ -428,6 +428,15 @@ static int32_t fill_sockaddr(uint8_t family, sg_csl_u8 ip, uint16_t port,
 
 /* ---- Ring lifecycle ---- */
 
+uint32_t sg_align_offset_4k(sg_sl_u8 buf) {
+    if (buf.data == NULL) {
+        return 0u;
+    }
+    uintptr_t p = (uintptr_t)buf.data;
+    uintptr_t rem = p & (uintptr_t)(SG_DMA_ALIGN - 1u);
+    return (rem == 0u) ? 0u : (uint32_t)(SG_DMA_ALIGN - rem);
+}
+
 static uint32_t resolve_env_backend(uint32_t requested) {
     if (requested != SG_BACKEND_AUTO) {
         return requested;
@@ -450,10 +459,10 @@ static uint32_t resolve_env_backend(uint32_t requested) {
 
 static uint64_t ring_create_single_backend(uint32_t chosen_backend,
                                            uint32_t sq_entries,
-                                           uint32_t rx_count, uint32_t rx_size,
-                                           uint32_t tx_small_count, uint32_t tx_small_size,
-                                           uint32_t tx_large_count, uint32_t tx_large_size,
-                                           uint32_t dma_count, uint32_t dma_size,
+                                           sg_sl_u8 rx_backing, uint32_t rx_count, uint32_t rx_size,
+                                           sg_sl_u8 tx_small_backing, uint32_t tx_small_count, uint32_t tx_small_size,
+                                           sg_sl_u8 tx_large_backing, uint32_t tx_large_count, uint32_t tx_large_size,
+                                           sg_sl_u8 dma_backing, uint32_t dma_count, uint32_t dma_size,
                                            uint32_t fixed_files_cap,
                                            bool enable_latency_ring,
                                            bool enable_poll_ring) {
@@ -507,14 +516,22 @@ static uint64_t ring_create_single_backend(uint32_t chosen_backend,
             }
         }
         uint32_t total_rx = main_cnt + lat_cnt;
-        size_t arena_len = page_align_up((size_t)total_rx * (size_t)rsz);
-        void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) {
-            goto fail;
+        size_t need_bytes = (size_t)total_rx * (size_t)rsz;
+        if (rx_backing.data != NULL && rx_backing.len >= (int64_t)need_bytes) {
+            s->rx_arena = rx_backing.data;
+            s->rx_arena_len = need_bytes;
+            s->rx_external = true;
+        } else {
+            size_t arena_len = page_align_up(need_bytes);
+            void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) {
+                goto fail;
+            }
+            s->rx_arena = (uint8_t *)mem;
+            s->rx_arena_len = arena_len;
+            s->rx_external = false;
         }
-        s->rx_arena = (uint8_t *)mem;
-        s->rx_arena_len = arena_len;
         s->rx_size = rsz;
         s->main_rx_count = main_cnt;
         s->lat_rx_count = lat_cnt;
@@ -535,14 +552,22 @@ static uint64_t ring_create_single_backend(uint32_t chosen_backend,
     /* Small TX slab */
     if (tx_small_count > 0u) {
         uint32_t tsz = (tx_small_size == 0u) ? 4096u : tx_small_size;
-        size_t arena_len = page_align_up((size_t)tx_small_count * (size_t)tsz);
-        void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) {
-            goto fail;
+        size_t need_bytes = (size_t)tx_small_count * (size_t)tsz;
+        if (tx_small_backing.data != NULL && tx_small_backing.len >= (int64_t)need_bytes) {
+            s->tx_small_arena = tx_small_backing.data;
+            s->tx_small_arena_len = need_bytes;
+            s->tx_small_external = true;
+        } else {
+            size_t arena_len = page_align_up(need_bytes);
+            void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) {
+                goto fail;
+            }
+            s->tx_small_arena = (uint8_t *)mem;
+            s->tx_small_arena_len = arena_len;
+            s->tx_small_external = false;
         }
-        s->tx_small_arena = (uint8_t *)mem;
-        s->tx_small_arena_len = arena_len;
         s->tx_small_count = tx_small_count;
         s->tx_small_size = tsz;
         s->tx_small_descs = (sg_tx_desc_t *)calloc(tx_small_count, sizeof(sg_tx_desc_t));
@@ -560,14 +585,22 @@ static uint64_t ring_create_single_backend(uint32_t chosen_backend,
     /* Large TX slab */
     if (tx_large_count > 0u) {
         uint32_t tsz = (tx_large_size == 0u) ? 65536u : tx_large_size;
-        size_t arena_len = page_align_up((size_t)tx_large_count * (size_t)tsz);
-        void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) {
-            goto fail;
+        size_t need_bytes = (size_t)tx_large_count * (size_t)tsz;
+        if (tx_large_backing.data != NULL && tx_large_backing.len >= (int64_t)need_bytes) {
+            s->tx_large_arena = tx_large_backing.data;
+            s->tx_large_arena_len = need_bytes;
+            s->tx_large_external = true;
+        } else {
+            size_t arena_len = page_align_up(need_bytes);
+            void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) {
+                goto fail;
+            }
+            s->tx_large_arena = (uint8_t *)mem;
+            s->tx_large_arena_len = arena_len;
+            s->tx_large_external = false;
         }
-        s->tx_large_arena = (uint8_t *)mem;
-        s->tx_large_arena_len = arena_len;
         s->tx_large_count = tx_large_count;
         s->tx_large_size = tsz;
         s->tx_large_descs = (sg_tx_desc_t *)calloc(tx_large_count, sizeof(sg_tx_desc_t));
@@ -586,14 +619,24 @@ static uint64_t ring_create_single_backend(uint32_t chosen_backend,
     if (dma_count > 0u) {
         uint32_t dsz = (dma_size == 0u) ? SG_DMA_ALIGN : dma_size;
         dsz = (dsz + SG_DMA_ALIGN - 1u) & ~(SG_DMA_ALIGN - 1u);
-        size_t arena_len = page_align_up((size_t)dma_count * (size_t)dsz);
-        void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) {
-            goto fail;
+        size_t need_bytes = (size_t)dma_count * (size_t)dsz;
+        if (dma_backing.data != NULL &&
+            (((uintptr_t)dma_backing.data & (uintptr_t)(SG_DMA_ALIGN - 1u)) == 0u) &&
+            dma_backing.len >= (int64_t)need_bytes) {
+            s->dma_arena = dma_backing.data;
+            s->dma_arena_len = need_bytes;
+            s->dma_external = true;
+        } else {
+            size_t arena_len = page_align_up(need_bytes);
+            void *mem = mmap(NULL, arena_len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) {
+                goto fail;
+            }
+            s->dma_arena = (uint8_t *)mem;
+            s->dma_arena_len = arena_len;
+            s->dma_external = false;
         }
-        s->dma_arena = (uint8_t *)mem;
-        s->dma_arena_len = arena_len;
         s->dma_count = dma_count;
         s->dma_size = dsz;
         s->dma_free = (uint16_t *)malloc(dma_count * sizeof(uint16_t));
@@ -673,21 +716,23 @@ fail:
     return 0;
 }
 
-uint64_t sg_ring_create_backend(uint32_t backend,
-                                uint32_t sq_entries,
-                                uint32_t rx_count, uint32_t rx_size,
-                                uint32_t tx_small_count, uint32_t tx_small_size,
-                                uint32_t tx_large_count, uint32_t tx_large_size,
-                                uint32_t dma_count, uint32_t dma_size,
-                                uint32_t fixed_files_cap,
-                                bool enable_latency_ring,
-                                bool enable_poll_ring) {
+uint64_t sg_ring_create_backend_external(uint32_t backend,
+                                         uint32_t sq_entries,
+                                         sg_sl_u8 rx_backing, uint32_t rx_count, uint32_t rx_size,
+                                         sg_sl_u8 tx_small_backing, uint32_t tx_small_count, uint32_t tx_small_size,
+                                         sg_sl_u8 tx_large_backing, uint32_t tx_large_count, uint32_t tx_large_size,
+                                         sg_sl_u8 dma_backing, uint32_t dma_count, uint32_t dma_size,
+                                         uint32_t fixed_files_cap,
+                                         bool enable_latency_ring,
+                                         bool enable_poll_ring) {
     uint32_t target = resolve_env_backend(backend);
     if (target != SG_BACKEND_AUTO) {
-        return ring_create_single_backend(target, sq_entries, rx_count, rx_size,
-                                          tx_small_count, tx_small_size,
-                                          tx_large_count, tx_large_size,
-                                          dma_count, dma_size, fixed_files_cap,
+        return ring_create_single_backend(target, sq_entries,
+                                          rx_backing, rx_count, rx_size,
+                                          tx_small_backing, tx_small_count, tx_small_size,
+                                          tx_large_backing, tx_large_count, tx_large_size,
+                                          dma_backing, dma_count, dma_size,
+                                          fixed_files_cap,
                                           enable_latency_ring, enable_poll_ring);
     }
     /* Seastar-style auto fallback chain: io_uring -> linux-aio -> epoll */
@@ -697,16 +742,54 @@ uint64_t sg_ring_create_backend(uint32_t backend,
         SG_BACKEND_EPOLL,
     };
     for (uint32_t i = 0; i < 3u; i++) {
-        uint64_t r = ring_create_single_backend(order[i], sq_entries, rx_count, rx_size,
-                                                tx_small_count, tx_small_size,
-                                                tx_large_count, tx_large_size,
-                                                dma_count, dma_size, fixed_files_cap,
+        uint64_t r = ring_create_single_backend(order[i], sq_entries,
+                                                rx_backing, rx_count, rx_size,
+                                                tx_small_backing, tx_small_count, tx_small_size,
+                                                tx_large_backing, tx_large_count, tx_large_size,
+                                                dma_backing, dma_count, dma_size,
+                                                fixed_files_cap,
                                                 enable_latency_ring, enable_poll_ring);
         if (r != 0u) {
             return r;
         }
     }
     return 0u;
+}
+
+uint64_t sg_ring_create_external(uint32_t sq_entries,
+                                 sg_sl_u8 rx_backing, uint32_t rx_count, uint32_t rx_size,
+                                 sg_sl_u8 tx_small_backing, uint32_t tx_small_count, uint32_t tx_small_size,
+                                 sg_sl_u8 tx_large_backing, uint32_t tx_large_count, uint32_t tx_large_size,
+                                 sg_sl_u8 dma_backing, uint32_t dma_count, uint32_t dma_size,
+                                 uint32_t fixed_files_cap,
+                                 bool enable_latency_ring,
+                                 bool enable_poll_ring) {
+    return sg_ring_create_backend_external(SG_BACKEND_AUTO, sq_entries,
+                                           rx_backing, rx_count, rx_size,
+                                           tx_small_backing, tx_small_count, tx_small_size,
+                                           tx_large_backing, tx_large_count, tx_large_size,
+                                           dma_backing, dma_count, dma_size,
+                                           fixed_files_cap,
+                                           enable_latency_ring, enable_poll_ring);
+}
+
+uint64_t sg_ring_create_backend(uint32_t backend,
+                                uint32_t sq_entries,
+                                uint32_t rx_count, uint32_t rx_size,
+                                uint32_t tx_small_count, uint32_t tx_small_size,
+                                uint32_t tx_large_count, uint32_t tx_large_size,
+                                uint32_t dma_count, uint32_t dma_size,
+                                uint32_t fixed_files_cap,
+                                bool enable_latency_ring,
+                                bool enable_poll_ring) {
+    sg_sl_u8 empty = {NULL, 0};
+    return sg_ring_create_backend_external(backend, sq_entries,
+                                           empty, rx_count, rx_size,
+                                           empty, tx_small_count, tx_small_size,
+                                           empty, tx_large_count, tx_large_size,
+                                           empty, dma_count, dma_size,
+                                           fixed_files_cap,
+                                           enable_latency_ring, enable_poll_ring);
 }
 
 uint64_t sg_ring_create(uint32_t sq_entries,
@@ -752,24 +835,24 @@ void sg_ring_destroy(uint64_t ring) {
         (void)close(s->splice_pipe[1]);
     }
 
-    if (s->rx_arena != NULL) {
+    if (s->rx_arena != NULL && !s->rx_external) {
         (void)munmap(s->rx_arena, s->rx_arena_len);
     }
-    if (s->tx_small_arena != NULL) {
+    if (s->tx_small_arena != NULL && !s->tx_small_external) {
         (void)munmap(s->tx_small_arena, s->tx_small_arena_len);
     }
     free(s->tx_small_descs);
     free(s->tx_small_free);
     free(s->tx_small_used);
 
-    if (s->tx_large_arena != NULL) {
+    if (s->tx_large_arena != NULL && !s->tx_large_external) {
         (void)munmap(s->tx_large_arena, s->tx_large_arena_len);
     }
     free(s->tx_large_descs);
     free(s->tx_large_free);
     free(s->tx_large_used);
 
-    if (s->dma_arena != NULL) {
+    if (s->dma_arena != NULL && !s->dma_external) {
         (void)munmap(s->dma_arena, s->dma_arena_len);
     }
     free(s->dma_free);

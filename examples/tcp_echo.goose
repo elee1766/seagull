@@ -23,10 +23,21 @@ var g_clients_done:   i32  = 0;
 var g_clients_ok:     i32  = 0;
 var g_cli_bufs:       u8[1024] = [0; 1024];
 
-// Echoes every received PBUF_RING chunk back using zero-scratch copy_rx_to_tx
-// + send_all with the linear TX buffer parked on c.tx_held.
+// Non-yielding zero-copy RX->TX slice copy inside Goose arenas (zero C FFI bounce).
+inline fn echo_copy_rx_to_tx(rx_id: u16, tx_id: u16, n: u32) -> bool {
+    let src = seagull::rx_slice(rx_id, 0, n);
+    let dst = seagull::tx_slice(tx_id);
+    if src.len < n || dst.len < n {
+        return false;
+    }
+    dst[..n].copy_from(src[..n]);
+    return true;
+}
+
+// Echoes every received PBUF_RING chunk back using zero-copy rx_slice -> tx_slice
+// + send_all with the TX slot parked on c.tx_held.
 coro fn echo_server_conn(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
 ) -> bool resume seagull::Event {
     loop {
         var rf = seagull_tcp::recv_chunk { c, IO_TIMEOUT_MS };
@@ -41,25 +52,22 @@ coro fn echo_server_conn(
             return true;
         }
 
-        var tx_id: u16 = 0;
-        {
-            let h = seagull_tcp::tx_buf_take_best(c.ring, n > 4096);
-            if !h {
-                seagull::rx_recycle(c.ring, rx_id);
-                seagull::shard_metrics.rx_recycled += 1;
-                seagull::shard_metrics.tx_alloc_fails += 1;
-                return false;
-            }
-            tx_id = h.id;
-            let copied = seagull::copy_rx_to_tx(c.ring, rx_id, 0, tx_id, 0, n);
+        let raw_tx = seagull_tcp::tx_alloc_best(c.ring, n > 4096);
+        if raw_tx < 0 {
             seagull::rx_recycle(c.ring, rx_id);
             seagull::shard_metrics.rx_recycled += 1;
-            if copied < 0 || (copied as u32) != n {
-                seagull::tx_buf_release(c.ring, h);
-                return false;
-            }
-            seagull::conn_park_tx(c, h);
+            seagull::shard_metrics.tx_alloc_fails += 1;
+            return false;
         }
+        let tx_id = raw_tx as u16;
+        let copied = echo_copy_rx_to_tx(rx_id, tx_id, n);
+        seagull::rx_recycle(c.ring, rx_id);
+        seagull::shard_metrics.rx_recycled += 1;
+        if !copied {
+            seagull::tx_free(c.ring, tx_id);
+            return false;
+        }
+        seagull::conn_park_tx(c, tx_id);
 
         let sok = seagull_tcp::send_all(c, tx_id, n, 0, IO_TIMEOUT_MS);
         seagull::conn_clear_tx(c);
@@ -85,9 +93,10 @@ coro fn self_test_client(
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     let base = (client_idx as i64) * 256;
     let msg = "seagull tcp_echo loopback round-trip!";
@@ -143,16 +152,17 @@ fn on_accept(fd: i32, more: bool) {
         let _ = seagull::tcp_configure_accepted(fd);
         let slot = seagull::task_alloc(g_echo_group);
         ensure_slot_entry(slot);
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_any_v4(0));
-        let f = srv_frames.take(echo_server_conn { c_lin });
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_any_v4(0));
+        assert(cid != seagull::CONN_NONE);
+        let f = srv_frames.take(echo_server_conn { seagull::conns[cid] });
+        seagull::task_attach_conn(slot, cid);
         let prev = replace(slot_table[slot].srv, f);
         if prev { srv_frames.release(prev); }
         slot_table[slot].kind = KIND_SERVER;
         seagull::task_wake(slot, seagull::Event.Started);
     }
     if !more && !seagull::reactor_should_stop() && g_listen_fd >= 0 {
-        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, false);
+        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, true);
     }
 }
 
@@ -286,7 +296,7 @@ fn main() {
     assert(g_listen_fd >= 0);
     let actual_port = seagull::sock_local_port(g_listen_fd);
     assert(actual_port > 0);
-    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, false) == 0);
+    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, true) == 0);
 
     if self_test {
         for ci in SELF_TEST_CLIENTS {

@@ -62,8 +62,18 @@ coro fn send_dgram(fd: i32, fixed: bool, tx_id: u16, len: u32, dst: seagull::Add
     };
 }
 
+inline fn udp_tx_copy(tx_id: u16, data: const u8[:]) -> bool {
+    let dst = seagull::tx_slice(tx_id);
+    if data.len > dst.len {
+        return false;
+    }
+    dst[..data.len].copy_from(data);
+    return true;
+}
+
 // Convenience helper: allocate a small (<= 4096 B) or large (> 4096 B) TX slab
-// buffer, copy `data` into it, send via `send_dgram`, and free the TX buffer.
+// buffer, copy `data` directly into Goose-owned `tx_slice`, send via `send_dgram`,
+// and free the TX buffer.
 coro fn send_dgram_bytes(fd: i32, fixed: bool, data: const u8[:], dst: seagull::Addr, src: seagull::OptIp, ecn: u8, gso_size: u16, flags: u8, timeout_ms: u32) -> bool resume seagull::Event {
     let dlen = data.len as u32;
     let large = data.len > 4096;
@@ -73,14 +83,25 @@ coro fn send_dgram_bytes(fd: i32, fixed: bool, data: const u8[:], dst: seagull::
         return false;
     }
     let tx_id = raw_id as u16;
-    let written = seagull::tx_write(seagull::reactor.ring, tx_id, 0, data);
-    if written != data.len as i32 {
+    if !udp_tx_copy(tx_id, data) {
         seagull::tx_free(seagull::reactor.ring, tx_id);
         return false;
     }
     let ok = send_dgram(fd, fixed, tx_id, dlen, dst, src, ecn, gso_size, flags, timeout_ms);
     seagull::tx_free(seagull::reactor.ring, tx_id);
     return ok;
+}
+
+// Zero-copy slice of the entire datagram payload (or GRO coalesced batch) in `rx_id`.
+// Valid until `seagull::rx_recycle(seagull::reactor.ring, rx_id)` is called.
+fn dgram_payload_slice(rx_id: u16, meta: const seagull::DgramMeta&) -> const u8[:] {
+    return seagull::rx_slice(rx_id, meta.payload_offset, meta.payload_len);
+}
+
+// Zero-copy slice of GRO segment `seg_idx` directly inside `rx_id` (no memcpy).
+fn dgram_segment_slice(rx_id: u16, meta: const seagull::DgramMeta&, seg_idx: u32) -> const u8[:] {
+    let off, slen = dgram_gro_segment(meta, seg_idx);
+    return seagull::rx_slice(rx_id, off, slen);
 }
 
 // ---- Pure sans-I/O UDP GRO segment iteration helpers ----

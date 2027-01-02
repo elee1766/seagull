@@ -43,7 +43,7 @@ fn format_content_length_header(n: u64) {
 //  2. Sends HTTP response headers as 2 scatter-gather iovecs in one SQE with `MSG_MORE`.
 //  3. Streams file payload zero-copy via `send_file_splice`.
 coro fn static_server_conn(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
 ) -> bool resume seagull::Event {
     var rf = seagull_tcp::recv_until { c, "\r\n\r\n", g_req_buf[..], 4096, IO_TIMEOUT_MS };
     var rev = seagull::Event.Started;
@@ -121,9 +121,10 @@ coro fn self_test_client(
     let fd, cok = result(cf);
     assert(cok && fd >= 0);
 
-    let c_lin = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
-    let c .= c_lin;
-    seagull::task_attach_conn(slot, c_lin);
+    let cid = seagull::conn_alloc(fd, false, seagull::addr_loopback_v4(port));
+    assert(cid != seagull::CONN_NONE);
+    let c .= seagull::conns[cid];
+    seagull::task_attach_conn(slot, cid);
 
     let req = "GET /demo.bin HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let wok = seagull_tcp::send_bytes(c, req, 0, IO_TIMEOUT_MS);
@@ -189,16 +190,17 @@ fn on_accept(fd: i32, more: bool) {
         let _ = seagull::tcp_configure_accepted(fd);
         let slot = seagull::task_alloc(0);
         ensure_slot_entry(slot);
-        let c_lin = seagull::conn_alloc(fd, false, seagull::addr_any_v4(0));
-        let f = srv_frames.take(static_server_conn { c_lin });
-        seagull::task_attach_conn(slot, c_lin);
+        let cid = seagull::conn_alloc(fd, false, seagull::addr_any_v4(0));
+        assert(cid != seagull::CONN_NONE);
+        let f = srv_frames.take(static_server_conn { seagull::conns[cid] });
+        seagull::task_attach_conn(slot, cid);
         let prev = replace(slot_table[slot].srv, f);
         if prev { srv_frames.release(prev); }
         slot_table[slot].kind = KIND_SERVER;
         seagull::task_wake(slot, seagull::Event.Started);
     }
     if !more && !seagull::reactor_should_stop() && g_listen_fd >= 0 {
-        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, false);
+        let _ = seagull_tcp::tcp_arm_accept(g_listen_fd, false, true);
     }
 }
 
@@ -322,7 +324,7 @@ fn main() {
     assert(g_listen_fd >= 0);
     let actual_port = seagull::sock_local_port(g_listen_fd);
     assert(actual_port > 0);
-    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, false) == 0);
+    assert(seagull_tcp::tcp_arm_accept(g_listen_fd, false, true) == 0);
 
     if g_self_test {
         let cslot = seagull::task_alloc(0);

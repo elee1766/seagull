@@ -85,6 +85,24 @@ extern fn sock_peer_addr_raw(fd: i32, out_ip: u8[:], out_port: u16[:]) -> i32 = 
 extern fn close_sync(fd: i32) = "sg_close_sync";
 
 // ---- sg_uring.h ----
+extern fn align_offset_4k(buf: u8[:]) -> u32 = "sg_align_offset_4k";
+extern fn ring_create_backend_external(backend: u32,
+                                       sq_entries: u32,
+                                       rx_backing: u8[:], rx_count: u32, rx_size: u32,
+                                       tx_small_backing: u8[:], tx_small_count: u32, tx_small_size: u32,
+                                       tx_large_backing: u8[:], tx_large_count: u32, tx_large_size: u32,
+                                       dma_backing: u8[:], dma_count: u32, dma_size: u32,
+                                       fixed_files_cap: u32,
+                                       enable_latency_ring: bool,
+                                       enable_poll_ring: bool) -> u64 = "sg_ring_create_backend_external";
+extern fn ring_create_external(sq_entries: u32,
+                               rx_backing: u8[:], rx_count: u32, rx_size: u32,
+                               tx_small_backing: u8[:], tx_small_count: u32, tx_small_size: u32,
+                               tx_large_backing: u8[:], tx_large_count: u32, tx_large_size: u32,
+                               dma_backing: u8[:], dma_count: u32, dma_size: u32,
+                               fixed_files_cap: u32,
+                               enable_latency_ring: bool,
+                               enable_poll_ring: bool) -> u64 = "sg_ring_create_external";
 extern fn ring_create(sq_entries: u32, rx_count: u32, rx_size: u32,
                       tx_small_count: u32, tx_small_size: u32,
                       tx_large_count: u32, tx_large_size: u32,

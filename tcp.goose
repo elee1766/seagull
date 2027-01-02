@@ -87,7 +87,7 @@ coro fn tcp_connect(
 // Returns `(rx_id, len, true)` when `len > 0` (caller must recycle `rx_id`),
 // or `(0, 0, false)` on EOF, timeout, closed, cancel, or error.
 coro fn recv_chunk(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     timeout_ms: u32,
 ) -> u16, u32, bool resume seagull::Event {
     let ev = yield (seagull::Wait.Recv {
@@ -112,7 +112,7 @@ coro fn recv_chunk(
 
 // Loops `Wait.Send` on short writes until all `len` bytes of `tx_id` are sent.
 coro fn send_all(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     tx_id: u16,
     len: u32,
     flags: u8,
@@ -146,21 +146,32 @@ coro fn send_all(
     return true;
 }
 
-// Helper: allocate a linear TX handle from the preferred tier, falling back to
-// the other tier if exhausted.
-fn tx_buf_take_best(ring: u64, want_large: bool) -> linear seagull::TxBuf? {
-    let h = seagull::tx_buf_take(ring, want_large);
-    if h {
-        return h;
+// Helper: allocate a TX slab id from the preferred tier, falling back to
+// the other tier if exhausted. Returns -1 if both tiers are exhausted.
+fn tx_alloc_best(ring: u64, want_large: bool) -> i32 {
+    let id = seagull::tx_alloc(ring, want_large);
+    if id >= 0 {
+        return id;
     }
-    return seagull::tx_buf_take(ring, !want_large);
+    return seagull::tx_alloc(ring, !want_large);
 }
 
-// Allocates a small or large TX slab buffer, parks its linear handle on
-// `c.tx_held` (so cancellation/release always frees it cleanly), writes `data`
-// in slot-sized chunks via `send_all`, and releases the TX slot on completion.
+// Non-yielding zero-copy fill into Goose-owned TX slab `tx_id` (kept off coro frames).
+inline fn tx_copy_chunk(tx_id: u16, src: const u8[:]) -> bool {
+    let dst = seagull::tx_slice(tx_id);
+    if src.len > dst.len {
+        return false;
+    }
+    dst[..src.len].copy_from(src);
+    return true;
+}
+
+// Allocates a small or large TX slab buffer, parks its id on `c.tx_held`
+// (so cancellation/release always frees it cleanly), writes `data` directly
+// into the Goose-owned TX arena via `tx_slice` (no C FFI copy), sends via
+// `send_all`, and releases the TX slot on completion.
 coro fn send_bytes(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     data: const u8[:],
     flags: u8,
     timeout_ms: u32,
@@ -170,29 +181,24 @@ coro fn send_bytes(
         return true;
     }
 
-    var tx_id: u16 = 0;
-    var cap: i64 = 0;
-    {
-        let h = tx_buf_take_best(c.ring, total > 4096);
-        if !h {
-            seagull::shard_metrics.tx_alloc_fails += 1;
-            return false;
-        }
-        tx_id = h.id;
-        cap = seagull::tx_capacity(c.ring, tx_id);
-        if cap <= 0 {
-            seagull::tx_buf_release(c.ring, h);
-            return false;
-        }
-        seagull::conn_park_tx(c, h);
+    let raw_id = tx_alloc_best(c.ring, total > 4096);
+    if raw_id < 0 {
+        seagull::shard_metrics.tx_alloc_fails += 1;
+        return false;
     }
+    let tx_id = raw_id as u16;
+    let cap = seagull::tx_capacity(c.ring, tx_id);
+    if cap <= 0 {
+        seagull::tx_free(c.ring, tx_id);
+        return false;
+    }
+    seagull::conn_park_tx(c, tx_id);
 
     var off: i64 = 0;
     while off < total {
         let rem = total - off;
         let chunk = if rem < cap { rem } else { cap };
-        let written = seagull::tx_write(c.ring, tx_id, 0, data[off..off + chunk]);
-        if written < chunk {
+        if !tx_copy_chunk(tx_id, data[off..off + chunk]) {
             seagull::conn_clear_tx(c);
             return false;
         }
@@ -216,7 +222,7 @@ coro fn send_bytes(
 // Submits a scatter-gather `Wait.SendIov` staged on `tx_id` via `tx_iov_reset`
 // and `tx_iov_push`. Returns `(bytes_sent, true)` on success.
 coro fn send_iov(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     tx_id: u16,
     flags: u8,
     timeout_ms: u32,
@@ -241,7 +247,7 @@ coro fn send_iov(
 // Zero-copy splices `total_len` bytes from `file_fd` at `offset` straight into
 // socket `c` via `IORING_OP_SPLICE` in chunks up to 64 KiB.
 coro fn send_file_splice(
-    c: seagull::Conn&<u32 in seagull::conns.items>,
+    c: seagull::Conn&,
     file_fd: i32,
     file_fixed: bool,
     offset: u64,
